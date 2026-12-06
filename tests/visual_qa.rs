@@ -15,6 +15,7 @@ impl Server {
     fn start() -> Self {
         let bin = env!("CARGO_BIN_EXE_slides-mcp-server");
         let mut child = Command::new(bin)
+            .env("SLIDES_MCP_ALLOWED_DIRS", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -102,7 +103,7 @@ fn open_deck_with_content(
     let r = s.call(
         *id,
         "save_presentation",
-        json!({"handle": &h, "output_path": path.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": path.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     *id += 1;

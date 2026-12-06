@@ -19,6 +19,7 @@ impl Server {
     fn start() -> Self {
         let bin = env!("CARGO_BIN_EXE_slides-mcp-server");
         let mut child = Command::new(bin)
+            .env("SLIDES_MCP_ALLOWED_DIRS", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -111,7 +112,7 @@ fn create_and_reopen(
     let saved = s.call(
         *id_start,
         "save_presentation",
-        json!({"handle": &h, "output_path": path.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": path.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     *id_start += 1;
@@ -215,7 +216,7 @@ fn paragraph_tools_add_delete_move() {
     let saved = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -255,7 +256,7 @@ fn set_paragraph_format_tool() {
     let saved = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -312,7 +313,7 @@ fn run_tools_add_edit_delete() {
     let saved = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -360,7 +361,7 @@ fn add_line_break_tool() {
     let saved = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -437,7 +438,7 @@ fn set_run_format_tool() {
     let saved = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -508,7 +509,7 @@ fn set_autofit_tool() {
     let saved = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();

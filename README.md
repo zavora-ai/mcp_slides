@@ -24,20 +24,52 @@ The installed binary is `slides-mcp-server`.
 
 > Requires [Rust](https://rustup.rs/) 1.94.1 or newer.
 
+## Configuration
+
+The server reads and writes files only inside the directories it is allowed to use.
+
+| Setting | Effect |
+|---|---|
+| `--allow-dir <DIR>` | Allow `DIR`; repeat for more than one. |
+| `SLIDES_MCP_ALLOWED_DIRS` | Directories to allow, separated like `PATH` (`:` on Unix, `;` on Windows). Combined with `--allow-dir`. |
+| Neither set | The working directory is allowed — unless it is the file-system root, as it is for clients that launch servers from `/`. Then no directory is allowed and every file tool explains how to allow one. |
+| `RUST_LOG` | Log level for the diagnostics written to stderr (default `warn`). |
+
+A relative path in a tool call is taken from the first allowed directory.
+
+| Limit | Default |
+|---|---|
+| `.pptx` file read by `open_presentation` | 256 MiB |
+| Decompressed size of an opened deck | 1 GiB in total, 256 MiB per part, 20,000 entries |
+| Image read by `add_image` / `set_background` | 32 MiB |
+| Each PNG passed to `diff_slide_render` | 32 MiB decoded |
+| Open decks | 25 (least recently used closed first), each closed after 30 minutes idle |
+
+Rust code embedding the server sets these through
+`slides_mcp_server::config::ServerConfig` and `SlidesServer::with_config`.
+
 ## Client Configuration
 
 ### Claude Desktop
 
-Add to `claude_desktop_config.json`:
+Add to `claude_desktop_config.json` (Claude Desktop starts servers from `/`, so name the
+directory explicitly):
 
 ```json
 {
   "mcpServers": {
     "slides": {
-      "command": "/path/to/slides-mcp-server"
+      "command": "/path/to/slides-mcp-server",
+      "args": ["--allow-dir", "/Users/you/Documents/Decks"]
     }
   }
 }
+```
+
+### Claude Code
+
+```bash
+claude mcp add slides -- slides-mcp-server --allow-dir "$PWD"
 ```
 
 ### Kiro / Cursor
@@ -48,7 +80,8 @@ Same shape, in `.kiro/settings/mcp.json` or `.cursor/mcp.json`:
 {
   "mcpServers": {
     "slides": {
-      "command": "/path/to/slides-mcp-server"
+      "command": "/path/to/slides-mcp-server",
+      "env": { "SLIDES_MCP_ALLOWED_DIRS": "/path/to/project" }
     }
   }
 }
@@ -67,7 +100,7 @@ Same shape, in `.kiro/settings/mcp.json` or `.cursor/mcp.json`:
 - **Themes and layout patterns** — apply a look, or an arrangement, across a deck
 - **Palettes and type pairings** — list what is available before choosing
 - **Design review** — `lint_design` for layout problems, `check_contrast` for legibility on a projector
-- **Rendering** — SVG or PNG per slide, and `diff_slide_render` to compare two versions
+- **Rendering** — SVG or PNG per slide, returned inline or written to a file, and `diff_slide_render` to compare two versions
 - **Export** — PDF for the whole deck, markdown for the text
 - **Speaker notes, footers, hyperlinks and click actions**
 - **Document properties** — read and write core metadata
@@ -75,48 +108,156 @@ Same shape, in `.kiro/settings/mcp.json` or `.cursor/mcp.json`:
 
 ## Tools Reference (71 tools)
 
+Every tool declares a title, an input schema, the output schema below and annotations:
+`readOnlyHint`, `destructiveHint` and `idempotentHint` as the Effect column states, and
+`openWorldHint: false` — no tool reaches the network.
+
+| Effect | Annotations |
+|---|---|
+| read-only | `readOnlyHint: true` |
+| adds | `destructiveHint: false`, `idempotentHint: false` |
+| changes, idempotent | `destructiveHint: false`, `idempotentHint: true` |
+| replaces / writes a file / discards unsaved edits | `destructiveHint: true`, `idempotentHint: true` |
+| removes / adds or replaces | `destructiveHint: true`, `idempotentHint: false` |
+
 ### Presentation lifecycle (9)
 
-`create_presentation` · `open_presentation` · `save_presentation` · `close_presentation` ·
-`save_pdf` · `describe_presentation` · `get_doc_properties` · `set_doc_properties` ·
-`list_templates`
+| Tool | Title | Effect |
+|---|---|---|
+| `create_presentation` | Create presentation | adds |
+| `open_presentation` | Open presentation | adds |
+| `save_presentation` | Save presentation | writes a file |
+| `close_presentation` | Close presentation | discards unsaved edits |
+| `save_pdf` | Export PDF | writes a file |
+| `describe_presentation` | Describe presentation | read-only |
+| `get_doc_properties` | Get document properties | read-only |
+| `set_doc_properties` | Set document properties | replaces |
+| `list_templates` | List deck templates | read-only |
 
 ### Slides (12)
 
-`add_slide` · `duplicate_slide` · `delete_slide` · `move_slide` · `set_slide_layout` ·
-`set_slide_size` · `set_background` · `set_title` · `set_notes` · `set_footer` · `read_slide` ·
-`inspect_slide`
+| Tool | Title | Effect |
+|---|---|---|
+| `add_slide` | Add slide | adds |
+| `duplicate_slide` | Duplicate slide | adds |
+| `delete_slide` | Delete slide | removes |
+| `move_slide` | Move slide | adds |
+| `set_slide_layout` | Validate slide layout | read-only |
+| `set_slide_size` | Set slide size | replaces |
+| `set_background` | Set slide background | replaces |
+| `set_title` | Set slide title | replaces |
+| `set_notes` | Set speaker notes | replaces |
+| `set_footer` | Set slide footer | replaces |
+| `read_slide` | Read slide | read-only |
+| `inspect_slide` | Inspect slide layout | read-only |
 
 ### Text (13)
 
-`add_text_box` · `add_paragraph` · `delete_paragraph` · `move_paragraph` · `add_run` ·
-`edit_run` · `delete_run` · `add_line_break` · `add_bullets` · `format_text` ·
-`set_run_format` · `set_paragraph_format` · `set_autofit`
+| Tool | Title | Effect |
+|---|---|---|
+| `add_text_box` | Add text box | adds |
+| `add_paragraph` | Add paragraph | adds |
+| `delete_paragraph` | Delete paragraph | removes |
+| `move_paragraph` | Move paragraph | adds |
+| `add_run` | Add text run | adds |
+| `edit_run` | Edit text run | replaces |
+| `delete_run` | Delete text run | removes |
+| `add_line_break` | Add line break | adds |
+| `add_bullets` | Set body bullets | replaces |
+| `format_text` | Format placeholder text | replaces |
+| `set_run_format` | Format text run | replaces |
+| `set_paragraph_format` | Format paragraph | replaces |
+| `set_autofit` | Set text autofit | replaces |
 
 ### Shapes (11)
 
-`add_shape` · `add_autoshape` · `add_freeform` · `add_connector` · `delete_shape` ·
-`reorder_shape` · `set_shape_fill` · `set_shape_line` · `set_shape_geometry` ·
-`set_hyperlink` · `set_click_action`
+| Tool | Title | Effect |
+|---|---|---|
+| `add_shape` | Add shape | adds |
+| `add_autoshape` | Add preset autoshape | adds |
+| `add_freeform` | Add freeform shape | adds |
+| `add_connector` | Add connector | adds |
+| `delete_shape` | Delete shape | removes |
+| `reorder_shape` | Reorder shape | adds |
+| `set_shape_fill` | Set shape fill | replaces |
+| `set_shape_line` | Set shape outline | replaces |
+| `set_shape_geometry` | Set shape geometry | replaces |
+| `set_hyperlink` | Set run hyperlink | replaces |
+| `set_click_action` | Set shape click action | replaces |
 
 ### Tables (11)
 
-`add_table` · `set_table_cell` · `set_cell_text` · `set_cell_style` · `set_table_sizing` ·
-`table_add_row` · `table_remove_row` · `table_add_column` · `table_remove_column` ·
-`merge_cells` · `split_cell`
+| Tool | Title | Effect |
+|---|---|---|
+| `add_table` | Add table | adds |
+| `set_table_cell` | Set table cell | replaces |
+| `set_cell_text` | Set cell text | replaces |
+| `set_cell_style` | Set cell style | replaces |
+| `set_table_sizing` | Size table row or column | replaces |
+| `table_add_row` | Add table row | adds |
+| `table_remove_row` | Remove table row | removes |
+| `table_add_column` | Add table column | adds |
+| `table_remove_column` | Remove table column | removes |
+| `merge_cells` | Merge table cells | replaces |
+| `split_cell` | Split table cell | changes, idempotent |
 
 ### Images and charts (5)
 
-`add_image` · `set_image_crop` · `set_image_rotation` · `add_chart` · `set_chart_data`
+| Tool | Title | Effect |
+|---|---|---|
+| `add_image` | Add image | adds |
+| `set_image_crop` | Crop image | replaces |
+| `set_image_rotation` | Rotate image | replaces |
+| `add_chart` | Add chart | adds |
+| `set_chart_data` | Set chart data | replaces |
 
 ### Rendering and export (4)
 
-`render_slide` · `diff_slide_render` · `to_markdown` · `extract_outline`
+| Tool | Title | Effect |
+|---|---|---|
+| `render_slide` | Render slide | writes a file |
+| `diff_slide_render` | Diff slide renders | read-only |
+| `to_markdown` | Deck as Markdown | read-only |
+| `extract_outline` | Extract deck outline | read-only |
 
 ### Design and review (6)
 
-`apply_theme` · `apply_layout_pattern` · `list_palettes` · `list_font_pairings` ·
-`check_contrast` · `lint_design`
+| Tool | Title | Effect |
+|---|---|---|
+| `apply_theme` | Apply theme | replaces |
+| `apply_layout_pattern` | Apply layout pattern | adds or replaces |
+| `list_palettes` | List palettes | read-only |
+| `list_font_pairings` | List font pairings | read-only |
+| `check_contrast` | Check contrast | read-only |
+| `lint_design` | Lint slide design | read-only |
+
+### Results
+
+Every result carries the same envelope as `structuredContent`, described by each tool's
+`outputSchema`, and serialized as JSON in the first text block:
+
+```json
+{ "status": "success", "message": "Opened presentation", "data": { "handle": "…", "slide_count": 3 } }
+{ "status": "error", "category": "already_exists", "message": "…", "suggestion": "…" }
+```
+
+A failed call sets `isError: true`. Error categories: `not_found`, `invalid_input`,
+`access_denied`, `already_exists`, `capacity_exceeded`, `io_error`, `engine_unsupported`.
+`render_slide` without `output_path` adds the image as an `image` content block.
+
+## Resources
+
+| URI | Content |
+|---|---|
+| `slides://catalog/templates` | Deck templates for `create_presentation` (JSON) |
+| `slides://catalog/palettes` | Color palettes (JSON) |
+| `slides://catalog/font-pairings` | Heading and body font pairs (JSON) |
+| `slides://deck/{handle}/outline.md` | An open deck's titles, bullets and notes (Markdown) |
+| `slides://deck/{handle}/outline.json` | An open deck's structured outline (JSON) |
+| `slides://deck/{handle}/slides/{index}.png` | A PNG preview of one slide |
+
+The catalogs are listed by `resources/list`; the deck resources are templates in
+`resources/templates/list`.
 
 ## Examples
 
@@ -132,7 +273,8 @@ The assistant calls `create_presentation`, then `add_slide` and `set_title` for 
 **Prompt:** "Open board-deck.pptx and shorten the text on slide 4"
 
 `open_presentation` returns a handle and a slide count. `read_slide` shows what is there, then
-`edit_run` changes the text of one run, then `save_presentation` writes it back.
+`edit_run` changes the text of one run, then `save_presentation` with `overwrite: true` writes
+it back.
 
 Editing is addressed by index — `slide`, then `shape_idx`, then `para_idx` and `run_idx` — so a
 change names the thing it applies to rather than matching on text.
@@ -143,17 +285,40 @@ change names the thing it applies to rather than matching on text.
 
 `check_contrast` reports the ratio of each text run against what is behind it. `lint_design`
 covers the rest: text overflowing its shape, elements off the slide, inconsistent type sizes.
+`render_slide` without an `output_path` shows the slide itself.
 
-## Notes on addressing
+## Security
 
-A deck is a tree — slides hold shapes, shapes hold paragraphs, paragraphs hold runs — and the
-tools follow it. Anything that changes text takes the indices down to the level it operates on.
+| Concern | Behaviour |
+|---|---|
+| Paths | Resolved with symbolic links and `..` before the check; anything outside the allowed directories is refused with `access_denied`. |
+| Symbolic links | Followed for reads only when the target is inside an allowed directory; never written through. |
+| Overwrites | `save_presentation`, `save_pdf` and `render_slide` refuse an existing file unless `overwrite: true`, and write through a temporary file and a rename, so a failed save leaves the old file intact. |
+| Extensions | Writes must end in `.pptx`, `.pdf`, `.png` or `.svg` as the tool produces. |
+| Hostile decks | Size-checked before reading and opened within package limits, so ZIP bombs and oversized parts are refused; a slide listed twice is refused; external picture links are never read or fetched. |
+| Images | Embedded only when the bytes are a PNG or JPEG image, whatever the extension. |
+| Links | `set_hyperlink` and `set_click_action` accept only `http`, `https` and `mailto` URLs. |
+| Network | None: the server opens no connections. |
 
-`render_slide` exposes the stable MCP rendering surface. Rust consumers that need SVG elements
-mapped directly back to source shapes can use the lower-level
-[`zavora-slide-render`](https://crates.io/crates/zavora-slide-render) API with
-`SvgOptions { identify }`; that engine capability remains available independently of the MCP
-tool schema.
+Handles are random UUIDs held in process memory; the server is meant for one user over stdio.
+
+## MCP compatibility
+
+Built on [`rmcp` 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.12.1).
+The server implements MCP revision
+[`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/changelog) — stateless
+requests with per-request `_meta`, `server/discover`, `resultType`, cache hints — and keeps the
+`initialize` handshake for clients on `2025-11-25` and earlier.
+
+| Capability | Support |
+|---|---|
+| Tools | 71, with titles, annotations and output schemas; `tools/list` is sorted by name and cacheable for an hour |
+| Structured results | `structuredContent` on every result, `isError` on failures |
+| Resources | Three catalogs and three deck templates |
+| Tasks extension | `render_slide`, `save_pdf` and `diff_slide_render` run as tasks when the client declares `io.modelcontextprotocol/tasks`; tasks can be polled and cancelled |
+| Server identity | Name, version, title, description and website in `serverInfo`, and instructions |
+| Transport | stdio |
+| Logging | stderr, through `RUST_LOG`; the deprecated MCP logging feature is not used |
 
 ## Build from source
 
@@ -173,32 +338,3 @@ Apache-2.0 — see [LICENSE](LICENSE) for details.
 Part of the [ADK-Rust Enterprise](https://enterprise.adk-rust.com) MCP server ecosystem.
 
 Built with ❤️ by [Zavora AI](https://zavora.ai)
-
-## rmcp and MCP compatibility
-
-This server is built with [`rmcp` 3.1.2](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.1.2) and requires Rust 1.94.1 or newer. The rmcp 3 rollout retains legacy MCP initialization compatibility and targets MCP protocol revisions `2025-11-25` and `2026-07-28`.
-
-## MCP 2026-07-28 rollout (P4 workflow/business)
-
-This server uses `rmcp` 3.1.2 and `adk-mcp-sdk` 0.2 with a minimum supported
-Rust version of **1.94.1**. It accepts stateless MCP 2026 requests with
-per-request protocol, client identity, and capability metadata while retaining
-the legacy MCP 2025-11-25 initialize flow for ordinary tools.
-
-- **Tasks:** `render_slide`, `diff_slide_render`, `add_run`, `edit_run`, `delete_run`, `set_run_format`
-- **MRTR approvals:** None; this server exposes no manifest-classified protected operations.
-- **Discovery and routing:** rmcp serves on-demand discovery and validates the
-  per-request protocol envelope; HTTP deployments can route with `Mcp-Method`
-  and `Mcp-Name`. The packaged binary currently uses stdio.
-- **Caching:** `tools/list` returns a public `ttlMs` of 60,000 for MCP 2026;
-  rmcp omits the cache fields for legacy clients.
-- **Deprecated extensions:** this server does not add new Roots, Sampling, or
-  dynamic client-registration dependencies.
-
-Protected tools require `MCP_REQUEST_STATE_KEY` with at least 32 high-entropy
-bytes. All replicas must share that key so sealed approval state can resume on
-another instance. Approval state is bound to the client identity, tool, and
-arguments and expires after two minutes. Missing identity, invalid state,
-rejection, or legacy protocol use fails closed. Task records are process-local
-for the current stdio runtime; use a durable task store before deploying the
-server behind scale-to-zero HTTP infrastructure.

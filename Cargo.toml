@@ -1,6 +1,6 @@
 [package]
 name = "slides-mcp-server"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.94.1"
 description = "Slides MCP Server — create, edit, and export PowerPoint (.pptx) presentations for AI agents"
@@ -10,15 +10,15 @@ homepage = "https://zavora.ai"
 keywords = ["mcp", "pptx", "powerpoint", "presentation", "ai"]
 categories = ["command-line-utilities"]
 readme = "README.md"
-exclude = [".cargo/"]
+exclude = [".cargo/", ".kiro/"]
 
 [dependencies]
 # schemars is implied by "server" but named here because the code refers to
-# rmcp::schemars directly.
-rmcp = { version = "3.1.2", features = ["server", "transport-io", "macros", "schemars"] }
-adk-mcp-sdk = { version = "0.2.0", git = "https://github.com/zavora-ai/adk-mcp-sdk.git", rev = "4dac4301441a8a51a042fd66cc1798f0ec3e3f55" }
-zavora-slide = "0.1.1"
-zavora-slide-oxml = "0.1.1"
+# rmcp::schemars directly. Default features are off so rmcp's optional chrono
+# (unmaintained, RUSTSEC-2026-0543) stays out of the build.
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io", "macros", "schemars"] }
+zavora-slide = "0.2.0"
+zavora-slide-oxml = "0.2.0"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,6 +31,16 @@ uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 
 [dev-dependencies]
-zavora-slide-opc = "0.1.1"
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "server", "transport-io", "macros"] }
+zavora-slide-opc = "0.2.0"
 
 [workspace]
+
+# LOCAL OVERRIDE — remove this whole section before `cargo publish`.
+# It builds against the unreleased zavora-slide 0.2.0 in the sibling checkout.
+# Publish zavora-slide 0.2.0 first, delete these lines, then run
+# `cargo update -p zavora-slide` and publish this crate.
+[patch.crates-io]
+zavora-slide = { path = "../zavora-slide/crates/zavora-slide" }
+zavora-slide-oxml = { path = "../zavora-slide/crates/zavora-slide-oxml" }
+zavora-slide-opc = { path = "../zavora-slide/crates/zavora-slide-opc" }
