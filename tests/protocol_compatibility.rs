@@ -1,9 +1,9 @@
 use rmcp::{
     model::{
-        CacheScope, CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientInfo,
+        CacheScope, CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig,
         GetTaskParams, Implementation, ProtocolVersion, TaskPayload,
     },
-    ClientHandler, ServiceExt,
+    ClientHandler, ClientLifecycleMode, ClientServiceExt, ServiceExt,
 };
 use slides_mcp_server::SlidesServer;
 
@@ -11,8 +11,8 @@ use slides_mcp_server::SlidesServer;
 struct LegacyClient;
 
 impl ClientHandler for LegacyClient {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::new(
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("slides-legacy-test", "1"),
         );
@@ -25,8 +25,8 @@ impl ClientHandler for LegacyClient {
 struct CurrentClient;
 
 impl ClientHandler for CurrentClient {
-    fn get_info(&self) -> ClientInfo {
-        let mut info = ClientInfo::new(
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::new(
             ClientCapabilities::builder().enable_tasks().build(),
             Implementation::new("slides-current-test", "1"),
         );
@@ -67,7 +67,24 @@ async fn current_protocol_advertises_tasks_and_cache_hints() {
             .unwrap();
     });
 
-    let client = CurrentClient.serve(client_transport).await.unwrap();
+    // MCP 2026-07-28 has no initialize handshake: a current client discovers the server and
+    // carries its identity on every request.
+    let client = CurrentClient
+        .serve_with_lifecycle(
+            client_transport,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .peer_info()
+            .expect("server peer info")
+            .protocol_version,
+        ProtocolVersion::V_2026_07_28
+    );
     assert!(client
         .peer_info()
         .expect("server peer info")
@@ -75,7 +92,7 @@ async fn current_protocol_advertises_tasks_and_cache_hints() {
         .supports_tasks());
     let tools = client.list_tools(None).await.unwrap();
     assert_eq!(tools.tools.len(), 71);
-    assert_eq!(tools.ttl_ms, Some(60_000));
+    assert_eq!(tools.ttl_ms, Some(3_600_000));
     assert_eq!(tools.cache_scope, Some(CacheScope::Public));
 
     let response = client
@@ -84,8 +101,7 @@ async fn current_protocol_advertises_tasks_and_cache_hints() {
                 serde_json::json!({
                     "handle": "missing",
                     "slide": 0,
-                    "format": "svg",
-                    "output_path": "/tmp/slides-mcp-task-smoke.svg"
+                    "format": "svg"
                 })
                 .as_object()
                 .unwrap()

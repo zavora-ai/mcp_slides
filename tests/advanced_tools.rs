@@ -14,6 +14,7 @@ impl Server {
     fn start() -> Self {
         let bin = env!("CARGO_BIN_EXE_slides-mcp-server");
         let mut child = Command::new(bin)
+            .env("SLIDES_MCP_ALLOWED_DIRS", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -69,7 +70,7 @@ fn open_deck(s: &mut Server, id: &mut i64, suffix: &str) -> (String, std::path::
     s.call(
         *id,
         "save_presentation",
-        json!({"handle": &h, "output_path": path.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": path.to_str().unwrap(), "overwrite": true}),
     );
     *id += 1;
     s.call(*id, "close_presentation", json!({"handle": &h}));
@@ -130,7 +131,7 @@ fn set_footer_tool() {
     s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": path.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": path.to_str().unwrap(), "overwrite": true}),
     );
     id += 1;
     s.call(id, "close_presentation", json!({"handle": &h}));
@@ -182,7 +183,7 @@ fn add_autoshape_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();
@@ -221,7 +222,7 @@ fn add_connector_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();
@@ -250,7 +251,7 @@ fn add_freeform_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();
@@ -287,7 +288,7 @@ fn add_chart_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     // Verify the file can be reopened

@@ -17,6 +17,8 @@ pub struct CreateInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OpenInput {
+    /// Path of the .pptx to open, inside an allowed directory. A relative path is
+    /// resolved against the first allowed directory.
     pub file_path: String,
 }
 
@@ -24,7 +26,12 @@ pub struct OpenInput {
 #[serde(deny_unknown_fields)]
 pub struct SaveInput {
     pub handle: String,
+    /// Destination .pptx path inside an allowed directory. A relative path is
+    /// resolved against the first allowed directory.
     pub output_path: String,
+    /// Replace the file if it already exists. Default false: an existing file is
+    /// left untouched and the call fails.
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -148,7 +155,8 @@ pub struct SetBackgroundInput {
     pub slide: usize,
     /// Solid fill color hex, e.g. "#F5F5F5". Ignored if `image_path` is set.
     pub color: Option<String>,
-    /// Path to a PNG/JPEG to use as a stretched picture background.
+    /// Path to a PNG/JPEG, inside an allowed directory, to use as a stretched
+    /// picture background.
     pub image_path: Option<String>,
 }
 
@@ -165,6 +173,7 @@ pub struct SetSlideSizeInput {
 pub struct AddImageInput {
     pub handle: String,
     pub slide: usize,
+    /// Path to a PNG/JPEG inside an allowed directory.
     pub image_path: String,
     /// Position/size in inches.
     pub x_in: f64,
@@ -224,14 +233,21 @@ pub struct RenderSlideInput {
     pub slide: usize,
     /// "png" (default) or "svg".
     pub format: Option<String>,
-    pub output_path: String,
+    /// File to write the image to (.png or .svg, matching `format`), inside an
+    /// allowed directory. Omit to receive the image inline in the result instead.
+    pub output_path: Option<String>,
+    /// Replace `output_path` if it already exists. Default false.
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SavePdfInput {
     pub handle: String,
+    /// Destination .pdf path inside an allowed directory.
     pub output_path: String,
+    /// Replace the file if it already exists. Default false.
+    pub overwrite: Option<bool>,
 }
 
 // ─── Shape geometry / lifecycle ──────────────────────────────────────────────
@@ -684,7 +700,7 @@ pub struct SetHyperlinkInput {
     pub shape_idx: usize,
     pub para_idx: usize,
     pub run_idx: usize,
-    /// URL to link to (e.g. <https://example.com>).
+    /// URL to link to: http, https or mailto (e.g. <https://example.com>).
     pub url: String,
 }
 
@@ -696,7 +712,8 @@ pub struct SetClickActionInput {
     pub shape_idx: usize,
     /// Action type: "url" (external link) or "jump" (jump to slide).
     pub action_type: String,
-    /// URL for "url" type, or slide number (as string) for "jump" type.
+    /// For "url": an http, https or mailto URL. For "jump": the zero-based index
+    /// of the slide to jump to, as a string (e.g. "2" for the third slide).
     pub target: String,
 }
 

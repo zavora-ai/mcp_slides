@@ -16,6 +16,7 @@ impl Server {
     fn start() -> Self {
         let bin = env!("CARGO_BIN_EXE_slides-mcp-server");
         let mut child = Command::new(bin)
+            .env("SLIDES_MCP_ALLOWED_DIRS", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -100,7 +101,7 @@ fn create_deck_with_shape(
     let r = s.call(
         *id,
         "save_presentation",
-        json!({"handle": &h, "output_path": path.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": path.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     *id += 1;
@@ -144,7 +145,7 @@ fn set_shape_geometry_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -173,7 +174,7 @@ fn delete_shape_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -215,7 +216,7 @@ fn reorder_shape_tool() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -245,7 +246,7 @@ fn set_shape_fill_solid() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -283,7 +284,7 @@ fn set_shape_fill_gradient() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();
@@ -311,7 +312,7 @@ fn set_shape_fill_none() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();
@@ -339,7 +340,7 @@ fn set_shape_line_styled() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -369,7 +370,7 @@ fn set_shape_line_none() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();

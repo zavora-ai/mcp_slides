@@ -13,6 +13,7 @@ impl Server {
     fn start() -> Self {
         let bin = env!("CARGO_BIN_EXE_slides-mcp-server");
         let mut child = Command::new(bin)
+            .env("SLIDES_MCP_ALLOWED_DIRS", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -101,7 +102,7 @@ fn apply_layout_pattern_two_column() {
     let r = s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(r["status"], "success");
     std::fs::remove_file(&out).ok();
@@ -133,7 +134,7 @@ fn lint_design_returns_findings() {
     s.call(
         id,
         "save_presentation",
-        json!({"handle": &h, "output_path": path.to_str().unwrap()}),
+        json!({"handle": &h, "output_path": path.to_str().unwrap(), "overwrite": true}),
     );
     id += 1;
     s.call(id, "close_presentation", json!({"handle": &h}));

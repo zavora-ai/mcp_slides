@@ -1,6 +1,19 @@
 //! MCP server with tool routing for presentation authoring.
 
-use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
+use std::sync::Arc;
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::model::{
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    ContentBlock, CreateTaskResult, GetTaskParams, GetTaskResult, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
+    UpdateTaskParams,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
+use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, ErrorData, ServerHandler};
 use serde_json::{json, Value};
 use zavora_slide::{
     AutoFit, Bullet, BulletKind, Emu, Fill, ImageSrc, Layout, Presentation, RenderFormat,
@@ -8,7 +21,9 @@ use zavora_slide::{
 };
 use zavora_slide_oxml::SchemeColor;
 
-use crate::error::{category, engine_error, unknown_handle};
+use crate::config::ServerConfig as SlidesConfig;
+use crate::error::{category, engine_error, path_error, unknown_handle};
+use crate::paths::{read_bounded, write_atomic, PathError, PathPolicy};
 use crate::store::{new_store, Shared};
 use crate::types::inputs::{
     AddAutoshapeInput, AddBulletsInput, AddChartInput, AddConnectorInput, AddFreeformInput,
@@ -25,17 +40,73 @@ use crate::types::inputs::{
     SplitCellInput, TableAddColumnInput, TableAddRowInput, TableRemoveColumnInput,
     TableRemoveRowInput, TextBoxInput,
 };
-use crate::types::responses::{error, success};
+use crate::types::responses::{envelope_schema, error, success};
 
-/// The Slides MCP server. Holds open presentations in an in-memory handle store.
+/// Tools that run as protocol tasks when the client supports the tasks
+/// extension: the ones whose cost grows with the deck.
+const TASK_TOOLS: &[&str] = &["render_slide", "save_pdf", "diff_slide_render"];
+const TASK_TTL_MS: u64 = 15 * 60 * 1_000;
+/// How long a client may reuse `tools/list`: the tool set is fixed per release.
+const TOOLS_TTL_MS: u64 = 60 * 60 * 1_000;
+
+const INSTRUCTIONS: &str = "\
+Create or open a deck to get a handle, edit it with the other tools, then save it. \
+Handles live in server memory: they last until close_presentation, 30 minutes without use, \
+or 25 newer decks being open, so save before stopping.\n\
+Content is addressed by zero-based index: slide, then shape_idx, then para_idx and run_idx. \
+read_slide and extract_outline show what is there; inspect_slide, check_contrast and \
+lint_design review a slide; render_slide without output_path returns a preview image.\n\
+Files are read and written only inside the directories the user allowed; a relative path is \
+taken from the first of them. Saving never replaces an existing file unless overwrite is true.\n\
+Resources: slides://deck/{handle}/outline.md, slides://deck/{handle}/outline.json and \
+slides://deck/{handle}/slides/{index}.png expose an open deck; slides://catalog/* list the \
+templates, palettes and font pairings.";
+
+/// The Slides MCP server. Holds open presentations in an in-memory handle store
+/// and confines file access to the directories its [`SlidesConfig`] allows.
 #[derive(Clone)]
 pub struct SlidesServer {
     store: Shared,
+    config: Arc<SlidesConfig>,
+    tool_router: ToolRouter<Self>,
+    tasks: TaskManager,
 }
 
 impl SlidesServer {
+    /// A server scoped by [`SlidesConfig::from_env`]: the directories in
+    /// `SLIDES_MCP_ALLOWED_DIRS`, or else the working directory.
     pub fn new() -> Self {
-        Self { store: new_store() }
+        Self::with_config(SlidesConfig::from_env())
+    }
+
+    /// A server with an explicit configuration.
+    ///
+    /// ```
+    /// use slides_mcp_server::{config::ServerConfig, SlidesServer};
+    ///
+    /// let dir = std::env::temp_dir();
+    /// let server = SlidesServer::with_config(ServerConfig::with_allowed_dirs([dir.as_path()]));
+    /// # let _ = server;
+    /// ```
+    pub fn with_config(config: SlidesConfig) -> Self {
+        Self {
+            store: new_store(),
+            config: Arc::new(config),
+            tool_router: Self::tool_router(),
+            tasks: TaskManager::new(),
+        }
+    }
+
+    /// Read an image inside an allowed directory, within the image size limit.
+    fn read_image(&self, raw: &str) -> Result<ImageSrc, PathError> {
+        let path = PathPolicy::new(&self.config).resolve_read(raw)?;
+        let data = read_bounded(&path, self.config.max_image_bytes)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        Ok(ImageSrc::Bytes { data, ext })
     }
 }
 
@@ -48,11 +119,15 @@ impl Default for SlidesServer {
 #[tool_router]
 impl SlidesServer {
     #[tool(
-        description = "Create a new presentation. format: omit or 'blank' for a blank 16:9 deck, \
-        or 'business:<pitch|quarterly_review|training|roadmap>' with an optional `data` object to \
-        fill a template (see list_templates). Returns a handle."
+        title = "Create presentation",
+        description = "Create a new presentation. format: omit or 'blank' for a blank 16:9 deck, or 'business:<pitch|quarterly_review|training|roadmap>' with an optional `data` object to fill a template (see list_templates). Returns a handle for the other tools. A handle lasts until close_presentation, 30 minutes without use, or 25 newer decks being open.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn create_presentation(&self, Parameters(input): Parameters<CreateInput>) -> String {
+    async fn create_presentation(
+        &self,
+        Parameters(input): Parameters<CreateInput>,
+    ) -> CallToolResult {
         let pres = match input.format.as_deref() {
             None | Some("blank") => Presentation::new(),
             Some(fmt) => {
@@ -85,11 +160,20 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Open an existing .pptx file from disk. Returns a handle. Faithful round-trip \
-        on save if unedited; editing an opened deck currently rebuilds from extracted text (lossy)."
+        title = "Open presentation",
+        description = "Open an existing .pptx inside an allowed directory. Returns a handle (see create_presentation for its lifetime). Saving an unedited deck reproduces it byte for byte; edits change only the slides they touch, though adding an image or background to an opened slide rebuilds that slide from its text.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn open_presentation(&self, Parameters(input): Parameters<OpenInput>) -> String {
-        match Presentation::open(&input.file_path) {
+    async fn open_presentation(&self, Parameters(input): Parameters<OpenInput>) -> CallToolResult {
+        let bytes = match PathPolicy::new(&self.config)
+            .resolve_read(&input.file_path)
+            .and_then(|path| read_bounded(&path, self.config.max_deck_bytes))
+        {
+            Ok(bytes) => bytes,
+            Err(e) => return path_error(e),
+        };
+        match Presentation::open_from_bytes_with_limits(&bytes, &self.config.package_limits) {
             Ok(pres) => {
                 let count = pres.slide_count();
                 let handle = self.store.write().await.insert(pres);
@@ -102,23 +186,50 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Save a presentation to disk as .pptx.")]
-    async fn save_presentation(&self, Parameters(input): Parameters<SaveInput>) -> String {
-        let mut store = self.store.write().await;
-        let Some(pres) = store.get_mut(&input.handle) else {
-            return unknown_handle(&input.handle);
+    #[tool(
+        title = "Save presentation",
+        description = "Save a presentation as .pptx inside an allowed directory. Refuses to replace an existing file unless overwrite is true. The file is written whole or not at all.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn save_presentation(&self, Parameters(input): Parameters<SaveInput>) -> CallToolResult {
+        let target = match PathPolicy::new(&self.config).resolve_write(
+            &input.output_path,
+            &["pptx"],
+            input.overwrite.unwrap_or(false),
+        ) {
+            Ok(target) => target,
+            Err(e) => return path_error(e),
         };
-        match pres.save(&input.output_path) {
+        let bytes = {
+            let mut store = self.store.write().await;
+            let Some(pres) = store.get_mut(&input.handle) else {
+                return unknown_handle(&input.handle);
+            };
+            match pres.save_to_buffer() {
+                Ok(bytes) => bytes,
+                Err(e) => return engine_error(e),
+            }
+        };
+        match write_atomic(&target, &bytes) {
             Ok(()) => success(
-                format!("Saved to {}", input.output_path),
-                json!({ "output_path": input.output_path }),
+                format!("Saved to {}", target.display()),
+                json!({ "output_path": target.display().to_string(), "bytes": bytes.len() }),
             ),
-            Err(e) => engine_error(e),
+            Err(e) => path_error(e),
         }
     }
 
-    #[tool(description = "Close a presentation and free its memory.")]
-    async fn close_presentation(&self, Parameters(input): Parameters<HandleInput>) -> String {
+    #[tool(
+        title = "Close presentation",
+        description = "Close a presentation and free its memory.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn close_presentation(
+        &self,
+        Parameters(input): Parameters<HandleInput>,
+    ) -> CallToolResult {
         if self.store.write().await.remove(&input.handle) {
             success("Closed presentation", json!({ "handle": input.handle }))
         } else {
@@ -126,8 +237,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Describe a presentation: slide count (more detail in a later phase).")]
-    async fn describe_presentation(&self, Parameters(input): Parameters<HandleInput>) -> String {
+    #[tool(
+        title = "Describe presentation",
+        description = "Describe a presentation: its slide count.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn describe_presentation(
+        &self,
+        Parameters(input): Parameters<HandleInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -138,8 +257,13 @@ impl SlidesServer {
         )
     }
 
-    #[tool(description = "List available deck templates for create_presentation.")]
-    async fn list_templates(&self) -> String {
+    #[tool(
+        title = "List deck templates",
+        description = "List available deck templates for create_presentation.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_templates(&self) -> CallToolResult {
         success(
             "Deck templates",
             json!({ "templates": crate::templates::catalog() }),
@@ -147,10 +271,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Add a slide. layout: title, title_content (default), section_header, \
-        two_content, blank. Returns the new slide index."
+        title = "Add slide",
+        description = "Add a slide. layout: title, title_content (default), section_header, two_content, blank. Returns the new slide index.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_slide(&self, Parameters(input): Parameters<AddSlideInput>) -> String {
+    async fn add_slide(&self, Parameters(input): Parameters<AddSlideInput>) -> CallToolResult {
         let layout = match input.layout.as_deref() {
             None => Layout::TitleContent,
             Some(s) => match Layout::parse(s) {
@@ -175,8 +301,16 @@ impl SlidesServer {
         )
     }
 
-    #[tool(description = "Duplicate the slide at `slide`; the copy is inserted right after it.")]
-    async fn duplicate_slide(&self, Parameters(input): Parameters<SlideIndexInput>) -> String {
+    #[tool(
+        title = "Duplicate slide",
+        description = "Duplicate the slide at `slide`; the copy is inserted right after it.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn duplicate_slide(
+        &self,
+        Parameters(input): Parameters<SlideIndexInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -190,8 +324,13 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Delete the slide at `slide`.")]
-    async fn delete_slide(&self, Parameters(input): Parameters<SlideIndexInput>) -> String {
+    #[tool(
+        title = "Delete slide",
+        description = "Delete the slide at `slide`.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn delete_slide(&self, Parameters(input): Parameters<SlideIndexInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -205,8 +344,13 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Move the slide at `from` to position `to`.")]
-    async fn move_slide(&self, Parameters(input): Parameters<MoveSlideInput>) -> String {
+    #[tool(
+        title = "Move slide",
+        description = "Move the slide at `from` to position `to`.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn move_slide(&self, Parameters(input): Parameters<MoveSlideInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -218,11 +362,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Validate a slide's intended layout name. Accepted: title, title_content, \
-        section_header, two_content, blank. Generated decks currently use one structural layout; \
-        use the content and design-pattern tools to arrange slide geometry."
+        title = "Validate slide layout",
+        description = "Validate a slide's intended layout name. Accepted: title, title_content, section_header, two_content, blank. Generated decks currently use one structural layout; use the content and design-pattern tools to arrange slide geometry.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn set_slide_layout(&self, Parameters(input): Parameters<SetLayoutInput>) -> String {
+    async fn set_slide_layout(
+        &self,
+        Parameters(input): Parameters<SetLayoutInput>,
+    ) -> CallToolResult {
         if Layout::parse(&input.layout).is_none() {
             return error(
                 category::INVALID_INPUT,
@@ -247,8 +395,13 @@ impl SlidesServer {
         )
     }
 
-    #[tool(description = "Set the title text of a slide.")]
-    async fn set_title(&self, Parameters(input): Parameters<SetTitleInput>) -> String {
+    #[tool(
+        title = "Set slide title",
+        description = "Set the title text of a slide.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_title(&self, Parameters(input): Parameters<SetTitleInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -263,9 +416,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set the body bullets of a slide. Each item: text, optional level (0=top), optional bold."
+        title = "Set body bullets",
+        description = "Set the body bullets of a slide. Each item: text, optional level (0=top), optional bold.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn add_bullets(&self, Parameters(input): Parameters<AddBulletsInput>) -> String {
+    async fn add_bullets(&self, Parameters(input): Parameters<AddBulletsInput>) -> CallToolResult {
         let bullets: Vec<Bullet> = input
             .items
             .iter()
@@ -292,9 +448,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Add a positioned text box (position/size in inches) with optional formatting."
+        title = "Add text box",
+        description = "Add a positioned text box (position/size in inches) with optional formatting.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_text_box(&self, Parameters(input): Parameters<TextBoxInput>) -> String {
+    async fn add_text_box(&self, Parameters(input): Parameters<TextBoxInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -325,8 +484,13 @@ impl SlidesServer {
         success("Added text box", json!({ "slide": input.slide }))
     }
 
-    #[tool(description = "Set the speaker notes of a slide.")]
-    async fn set_notes(&self, Parameters(input): Parameters<SetNotesInput>) -> String {
+    #[tool(
+        title = "Set speaker notes",
+        description = "Set the speaker notes of a slide.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_notes(&self, Parameters(input): Parameters<SetNotesInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -341,10 +505,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Apply character formatting (bold/italic/underline/size_pt) to a placeholder's \
-        text (\"title\" or \"body\") on an opened slide, editing it in place."
+        title = "Format placeholder text",
+        description = "Apply character formatting (bold/italic/underline/size_pt) to a placeholder's text (\"title\" or \"body\") on an opened slide, editing it in place.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn format_text(&self, Parameters(input): Parameters<FormatTextInput>) -> String {
+    async fn format_text(&self, Parameters(input): Parameters<FormatTextInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -378,9 +544,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Apply a theme to the deck: accent color (overrides accent1) and heading/body fonts."
+        title = "Apply theme",
+        description = "Apply a theme to the deck: accent color (overrides accent1) and heading/body fonts.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn apply_theme(&self, Parameters(input): Parameters<ApplyThemeInput>) -> String {
+    async fn apply_theme(&self, Parameters(input): Parameters<ApplyThemeInput>) -> CallToolResult {
         let theme = ThemeSpec {
             accent: input.accent,
             heading_font: input.heading_font,
@@ -396,10 +565,31 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set a slide's background to a solid color (hex, e.g. \"#F5F5F5\") via `color`, \
-        or to a stretched PNG/JPEG via `image_path`."
+        title = "Set slide background",
+        description = "Set a slide's background to a solid color (hex, e.g. \"#F5F5F5\") via `color`, or to a stretched PNG/JPEG from inside an allowed directory via `image_path`.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_background(&self, Parameters(input): Parameters<SetBackgroundInput>) -> String {
+    async fn set_background(
+        &self,
+        Parameters(input): Parameters<SetBackgroundInput>,
+    ) -> CallToolResult {
+        let image = match input
+            .image_path
+            .as_deref()
+            .map(|path| self.read_image(path))
+        {
+            None => None,
+            Some(Ok(image)) => Some(image),
+            Some(Err(e)) => return path_error(e),
+        };
+        if image.is_none() && input.color.is_none() {
+            return error(
+                category::INVALID_INPUT,
+                "set_background requires either 'color' or 'image_path'",
+                "Provide a hex color or a path to a PNG/JPEG.",
+            );
+        }
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -408,31 +598,35 @@ impl SlidesServer {
             Ok(s) => s,
             Err(e) => return engine_error(e),
         };
-        if let Some(path) = &input.image_path {
-            match s.set_background_image(ImageSrc::Path(path.into())) {
+        match (image, &input.color) {
+            (Some(image), _) => match s.set_background_image(image) {
                 Ok(()) => success(
                     "Set background",
-                    json!({ "slide": input.slide, "image_path": path }),
+                    json!({ "slide": input.slide, "image_path": input.image_path }),
                 ),
                 Err(e) => engine_error(e),
+            },
+            (None, Some(color)) => {
+                s.set_background(Fill::Solid(color.clone()));
+                success(
+                    "Set background",
+                    json!({ "slide": input.slide, "color": color }),
+                )
             }
-        } else if let Some(color) = &input.color {
-            s.set_background(Fill::Solid(color.clone()));
-            success(
-                "Set background",
-                json!({ "slide": input.slide, "color": color }),
-            )
-        } else {
-            error(
-                category::INVALID_INPUT,
-                "set_background requires either 'color' or 'image_path'",
-                "Provide a hex color or a path to a PNG/JPEG.",
-            )
+            (None, None) => unreachable!("checked above"),
         }
     }
 
-    #[tool(description = "Set the deck slide size: \"16:9\" (default), \"4:3\", or \"16:10\".")]
-    async fn set_slide_size(&self, Parameters(input): Parameters<SetSlideSizeInput>) -> String {
+    #[tool(
+        title = "Set slide size",
+        description = "Set the deck slide size: \"16:9\" (default), \"4:3\", or \"16:10\".",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_slide_size(
+        &self,
+        Parameters(input): Parameters<SetSlideSizeInput>,
+    ) -> CallToolResult {
         let size = match input.preset.as_str() {
             "16:9" | "16x9" | "widescreen" => SlideSize::Widescreen,
             "4:3" | "4x3" | "standard" => SlideSize::Standard,
@@ -453,8 +647,13 @@ impl SlidesServer {
         success("Set slide size", json!({ "preset": input.preset }))
     }
 
-    #[tool(description = "Read a slide: its shapes (kind + text) and speaker notes.")]
-    async fn read_slide(&self, Parameters(input): Parameters<SlideIndexInput>) -> String {
+    #[tool(
+        title = "Read slide",
+        description = "Read a slide: its shapes (kind + text) and speaker notes.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn read_slide(&self, Parameters(input): Parameters<SlideIndexInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -475,8 +674,13 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Get a markdown outline of the whole deck (titles, bullets, notes).")]
-    async fn to_markdown(&self, Parameters(input): Parameters<HandleInput>) -> String {
+    #[tool(
+        title = "Deck as Markdown",
+        description = "Get a markdown outline of the whole deck (titles, bullets, notes).",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn to_markdown(&self, Parameters(input): Parameters<HandleInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -485,16 +689,23 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Add an image (PNG/JPEG) to a slide at the given position/size in inches."
+        title = "Add image",
+        description = "Add a PNG or JPEG image from inside an allowed directory to a slide at the given position and size in inches.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_image(&self, Parameters(input): Parameters<AddImageInput>) -> String {
+    async fn add_image(&self, Parameters(input): Parameters<AddImageInput>) -> CallToolResult {
+        let image = match self.read_image(&input.image_path) {
+            Ok(image) => image,
+            Err(e) => return path_error(e),
+        };
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
         let res = pres.slide_mut(input.slide).and_then(|mut s| {
             s.add_image(
-                ImageSrc::Path(input.image_path.clone().into()),
+                image,
                 Emu::inches(input.x_in),
                 Emu::inches(input.y_in),
                 Emu::inches(input.w_in),
@@ -508,10 +719,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Add an auto-shape: rect, round_rect, ellipse, triangle, arrow, line, callout. \
-        Position/size in inches; optional fill/outline hex."
+        title = "Add shape",
+        description = "Add an auto-shape: rect, round_rect, ellipse, triangle, arrow, line, callout. Position/size in inches; optional fill/outline hex.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_shape(&self, Parameters(input): Parameters<AddShapeInput>) -> String {
+    async fn add_shape(&self, Parameters(input): Parameters<AddShapeInput>) -> CallToolResult {
         let Some(preset) = ShapePreset::parse(&input.preset) else {
             return error(
                 category::INVALID_INPUT,
@@ -543,8 +756,13 @@ impl SlidesServer {
         success("Added shape", json!({ "slide": input.slide }))
     }
 
-    #[tool(description = "Add a table to a slide. Returns the table index for set_table_cell.")]
-    async fn add_table(&self, Parameters(input): Parameters<AddTableInput>) -> String {
+    #[tool(
+        title = "Add table",
+        description = "Add a table to a slide. Returns the table index for set_table_cell.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn add_table(&self, Parameters(input): Parameters<AddTableInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -567,8 +785,16 @@ impl SlidesServer {
         )
     }
 
-    #[tool(description = "Set the text of a table cell (table index from add_table).")]
-    async fn set_table_cell(&self, Parameters(input): Parameters<SetTableCellInput>) -> String {
+    #[tool(
+        title = "Set table cell",
+        description = "Set the text of a table cell (table index from add_table).",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_table_cell(
+        &self,
+        Parameters(input): Parameters<SetTableCellInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -590,11 +816,19 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Render a slide to an image file. format: 'png' (default) or 'svg'.")]
-    async fn render_slide(&self, Parameters(input): Parameters<RenderSlideInput>) -> String {
-        let fmt = match input.format.as_deref() {
-            None | Some("png") => RenderFormat::Png,
-            Some("svg") => RenderFormat::Svg,
+    #[tool(
+        title = "Render slide",
+        description = "Render a slide as 'png' (default) or 'svg'. With output_path, writes the image inside an allowed directory (overwrite: true to replace a file); without it, returns the image inline.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn render_slide(
+        &self,
+        Parameters(input): Parameters<RenderSlideInput>,
+    ) -> CallToolResult {
+        let (fmt, ext, mime) = match input.format.as_deref() {
+            None | Some("png") => (RenderFormat::Png, "png", "image/png"),
+            Some("svg") => (RenderFormat::Svg, "svg", "image/svg+xml"),
             Some(o) => {
                 return error(
                     category::INVALID_INPUT,
@@ -603,42 +837,105 @@ impl SlidesServer {
                 );
             }
         };
-        let mut store = self.store.write().await;
-        let Some(pres) = store.get_mut(&input.handle) else {
-            return unknown_handle(&input.handle);
+        let target = match input.output_path.as_deref().map(|path| {
+            PathPolicy::new(&self.config).resolve_write(
+                path,
+                &[ext],
+                input.overwrite.unwrap_or(false),
+            )
+        }) {
+            None => None,
+            Some(Ok(target)) => Some(target),
+            Some(Err(e)) => return path_error(e),
         };
-        match pres.render_slide(input.slide, fmt) {
-            Ok(bytes) => match std::fs::write(&input.output_path, bytes) {
+        let bytes = {
+            let mut store = self.store.write().await;
+            let Some(pres) = store.get_mut(&input.handle) else {
+                return unknown_handle(&input.handle);
+            };
+            match pres.render_slide(input.slide, fmt) {
+                Ok(bytes) => bytes,
+                Err(e) => return engine_error(e),
+            }
+        };
+        match target {
+            Some(target) => match write_atomic(&target, &bytes) {
                 Ok(()) => success(
                     "Rendered slide",
-                    json!({ "slide": input.slide, "output_path": input.output_path }),
+                    json!({
+                        "slide": input.slide,
+                        "format": ext,
+                        "output_path": target.display().to_string(),
+                    }),
                 ),
-                Err(e) => error(category::IO_ERROR, e.to_string(), "Check the output path."),
+                Err(e) => path_error(e),
             },
-            Err(e) => engine_error(e),
+            None => {
+                use base64::Engine;
+                let mut result = success(
+                    "Rendered slide",
+                    json!({
+                        "slide": input.slide,
+                        "format": ext,
+                        "mime_type": mime,
+                        "bytes": bytes.len(),
+                    }),
+                );
+                result.content.push(ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    mime,
+                ));
+                result
+            }
         }
     }
 
-    #[tool(description = "Export the whole deck to a PDF (one page per slide).")]
-    async fn save_pdf(&self, Parameters(input): Parameters<SavePdfInput>) -> String {
-        let mut store = self.store.write().await;
-        let Some(pres) = store.get_mut(&input.handle) else {
-            return unknown_handle(&input.handle);
+    #[tool(
+        title = "Export PDF",
+        description = "Export the whole deck as a PDF (one page per slide) inside an allowed directory. Refuses to replace an existing file unless overwrite is true.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn save_pdf(&self, Parameters(input): Parameters<SavePdfInput>) -> CallToolResult {
+        let target = match PathPolicy::new(&self.config).resolve_write(
+            &input.output_path,
+            &["pdf"],
+            input.overwrite.unwrap_or(false),
+        ) {
+            Ok(target) => target,
+            Err(e) => return path_error(e),
         };
-        match pres.save_pdf(&input.output_path) {
-            Ok(()) => success("Saved PDF", json!({ "output_path": input.output_path })),
-            Err(e) => engine_error(e),
+        let bytes = {
+            let mut store = self.store.write().await;
+            let Some(pres) = store.get_mut(&input.handle) else {
+                return unknown_handle(&input.handle);
+            };
+            match pres.to_pdf_bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => return engine_error(e),
+            }
+        };
+        match write_atomic(&target, &bytes) {
+            Ok(()) => success(
+                "Saved PDF",
+                json!({ "output_path": target.display().to_string(), "bytes": bytes.len() }),
+            ),
+            Err(e) => path_error(e),
         }
     }
 
     // ─── Paragraph tools ────────────────────────────────────────────────────
 
     #[tool(
-        description = "Add a paragraph to a shape's text frame. If `position` is omitted, \
-        appends to the end; otherwise inserts at the given 0-based index. \
-        Requires an opened deck (not a newly-created one)."
+        title = "Add paragraph",
+        description = "Add a paragraph to a shape's text frame. If `position` is omitted, appends to the end; otherwise inserts at the given 0-based index. Requires an opened deck (not a newly-created one).",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_paragraph(&self, Parameters(input): Parameters<AddParagraphInput>) -> String {
+    async fn add_paragraph(
+        &self,
+        Parameters(input): Parameters<AddParagraphInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -662,13 +959,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Delete a paragraph by index from a shape's text frame. \
-        Requires an opened deck."
+        title = "Delete paragraph",
+        description = "Delete a paragraph by index from a shape's text frame. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn delete_paragraph(
         &self,
         Parameters(input): Parameters<DeleteParagraphInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -687,10 +986,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Move (reorder) a paragraph within a shape's text frame. \
-        Moves the paragraph at index `from` to index `to`. Requires an opened deck."
+        title = "Move paragraph",
+        description = "Move (reorder) a paragraph within a shape's text frame. Moves the paragraph at index `from` to index `to`. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn move_paragraph(&self, Parameters(input): Parameters<MoveParagraphInput>) -> String {
+    async fn move_paragraph(
+        &self,
+        Parameters(input): Parameters<MoveParagraphInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -709,14 +1013,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set paragraph formatting properties: alignment, level, spacing, \
-        line-spacing, bullet. All properties are optional; only specified ones are changed. \
-        Requires an opened deck."
+        title = "Format paragraph",
+        description = "Set paragraph formatting properties: alignment, level, spacing, line-spacing, bullet. All properties are optional; only specified ones are changed. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn set_paragraph_format(
         &self,
         Parameters(input): Parameters<SetParagraphFormatInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -772,12 +1077,12 @@ impl SlidesServer {
     // ─── Autofit ─────────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Set the text-frame autofit behavior on a shape. Modes: \
-        \"none\" (text can overflow), \"shrink\" (shrink text on overflow), \
-        \"resize\" (resize shape to fit text). Optional font_scale_pct for shrink mode. \
-        Requires an opened deck."
+        title = "Set text autofit",
+        description = "Set the text-frame autofit behavior on a shape. Modes: \"none\" (text can overflow), \"shrink\" (shrink text on overflow), \"resize\" (resize shape to fit text). Optional font_scale_pct for shrink mode. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_autofit(&self, Parameters(input): Parameters<SetAutofitInput>) -> String {
+    async fn set_autofit(&self, Parameters(input): Parameters<SetAutofitInput>) -> CallToolResult {
         let autofit = match input.autofit.as_str() {
             "none" => AutoFit::None,
             "shrink" => {
@@ -813,13 +1118,15 @@ impl SlidesServer {
     // ─── Shape geometry / lifecycle ────────────────────────────────────────
 
     #[tool(
-        description = "Set the position (left/top), size (width/height) in inches, and optional \
-        rotation (degrees, clockwise) of a shape. Requires an opened deck."
+        title = "Set shape geometry",
+        description = "Set the position (left/top), size (width/height) in inches, and optional rotation (degrees, clockwise) of a shape. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn set_shape_geometry(
         &self,
         Parameters(input): Parameters<SetShapeGeometryInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -843,8 +1150,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Delete a shape by index from a slide. Requires an opened deck.")]
-    async fn delete_shape(&self, Parameters(input): Parameters<DeleteShapeInput>) -> String {
+    #[tool(
+        title = "Delete shape",
+        description = "Delete a shape by index from a slide. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn delete_shape(
+        &self,
+        Parameters(input): Parameters<DeleteShapeInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -863,10 +1178,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Move a shape to a different z-order position within the slide. \
-        Moves the shape at index `from` to index `to`. Requires an opened deck."
+        title = "Reorder shape",
+        description = "Move a shape to a different z-order position within the slide. Moves the shape at index `from` to index `to`. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn reorder_shape(&self, Parameters(input): Parameters<ReorderShapeInput>) -> String {
+    async fn reorder_shape(
+        &self,
+        Parameters(input): Parameters<ReorderShapeInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -887,12 +1207,15 @@ impl SlidesServer {
     // ─── Shape fill / line ──────────────────────────────────────────────────
 
     #[tool(
-        description = "Set the fill of a shape. fill_type: \"solid\" (requires color), \
-        \"gradient\" (requires gradient_stops + optional gradient_angle_deg), \
-        \"pattern\" (requires pattern_preset + pattern_fg + pattern_bg), or \"none\". \
-        Color accepts RGB hex (\"#FF0000\") or theme name (\"accent1\"). Requires an opened deck."
+        title = "Set shape fill",
+        description = "Set the fill of a shape. fill_type: \"solid\" (requires color), \"gradient\" (requires gradient_stops + optional gradient_angle_deg), \"pattern\" (requires pattern_preset + pattern_fg + pattern_bg), or \"none\". Color accepts RGB hex (\"#FF0000\") or theme name (\"accent1\"). Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_shape_fill(&self, Parameters(input): Parameters<SetShapeFillInput>) -> String {
+    async fn set_shape_fill(
+        &self,
+        Parameters(input): Parameters<SetShapeFillInput>,
+    ) -> CallToolResult {
         let fill = match input.fill_type.as_str() {
             "solid" => {
                 let Some(c) = &input.color else {
@@ -984,10 +1307,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set the outline (line) of a shape. line_type: \"styled\" (requires color + width_pt, \
-        optional dash) or \"none\". Color accepts RGB hex or theme name. Requires an opened deck."
+        title = "Set shape outline",
+        description = "Set the outline (line) of a shape. line_type: \"styled\" (requires color + width_pt, optional dash) or \"none\". Color accepts RGB hex or theme name. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_shape_line(&self, Parameters(input): Parameters<SetShapeLineInput>) -> String {
+    async fn set_shape_line(
+        &self,
+        Parameters(input): Parameters<SetShapeLineInput>,
+    ) -> CallToolResult {
         let line = match input.line_type.as_str() {
             "styled" => {
                 let Some(c) = &input.color else {
@@ -1040,11 +1368,15 @@ impl SlidesServer {
     // ─── Visual QA tools (read_only) ────────────────────────────────────────
 
     #[tool(
-        description = "Inspect a slide's layout: returns element bounding boxes, kinds, \
-        z-order, and findings (off-canvas, overlaps, margin violations, frame overflow, \
-        zero-area). Deterministic. Requires an opened deck."
+        title = "Inspect slide layout",
+        description = "Inspect a slide's layout: returns element bounding boxes, kinds, z-order, and findings (off-canvas, overlaps, margin violations, frame overflow, zero-area). Deterministic. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn inspect_slide(&self, Parameters(input): Parameters<SlideIndexInput>) -> String {
+    async fn inspect_slide(
+        &self,
+        Parameters(input): Parameters<SlideIndexInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1087,10 +1419,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Check WCAG contrast and minimum font size on a slide. Returns \
-        per-run contrast findings and undersized-text flags. Deterministic. Requires an opened deck."
+        title = "Check contrast",
+        description = "Check WCAG contrast and minimum font size on a slide. Returns per-run contrast findings and undersized-text flags. Deterministic. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn check_contrast(&self, Parameters(input): Parameters<SlideIndexInput>) -> String {
+    async fn check_contrast(
+        &self,
+        Parameters(input): Parameters<SlideIndexInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1123,14 +1460,25 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Compare two render states of a slide and return a changed-region \
-        summary. Pass render_a and render_b as base64-encoded PNG data (from render_slide). \
-        Deterministic. Requires an opened deck."
+        title = "Diff slide renders",
+        description = "Compare two render states of a slide and return a changed-region summary. Pass render_a and render_b as base64-encoded PNG data (from render_slide). Deterministic.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn diff_slide_render(
         &self,
         Parameters(input): Parameters<DiffSlideRenderInput>,
-    ) -> String {
+    ) -> CallToolResult {
+        let limit = self.config.max_render_input_bytes;
+        for (name, data) in [("render_a", &input.render_a), ("render_b", &input.render_b)] {
+            if data.len() / 4 * 3 > limit {
+                return error(
+                    category::CAPACITY_EXCEEDED,
+                    format!("{name} decodes to more than {limit} bytes"),
+                    "Compare renders produced by render_slide.",
+                );
+            }
+        }
         let a_bytes = match base64_decode(&input.render_a) {
             Ok(b) => b,
             Err(e) => {
@@ -1172,8 +1520,16 @@ impl SlidesServer {
 
     // ─── Table tools ────────────────────────────────────────────────────────
 
-    #[tool(description = "Add a row to a table. Appends at the bottom. Requires an opened deck.")]
-    async fn table_add_row(&self, Parameters(input): Parameters<TableAddRowInput>) -> String {
+    #[tool(
+        title = "Add table row",
+        description = "Add a row to a table. Appends at the bottom. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn table_add_row(
+        &self,
+        Parameters(input): Parameters<TableAddRowInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1192,8 +1548,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Remove a row from a table by index. Requires an opened deck.")]
-    async fn table_remove_row(&self, Parameters(input): Parameters<TableRemoveRowInput>) -> String {
+    #[tool(
+        title = "Remove table row",
+        description = "Remove a row from a table by index. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn table_remove_row(
+        &self,
+        Parameters(input): Parameters<TableRemoveRowInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1211,8 +1575,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Add a column to a table. Appends at the right. Requires an opened deck.")]
-    async fn table_add_column(&self, Parameters(input): Parameters<TableAddColumnInput>) -> String {
+    #[tool(
+        title = "Add table column",
+        description = "Add a column to a table. Appends at the right. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn table_add_column(
+        &self,
+        Parameters(input): Parameters<TableAddColumnInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1231,11 +1603,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Remove a column from a table by index. Requires an opened deck.")]
+    #[tool(
+        title = "Remove table column",
+        description = "Remove a column from a table by index. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
     async fn table_remove_column(
         &self,
         Parameters(input): Parameters<TableRemoveColumnInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1253,8 +1630,13 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Merge a rectangular region of table cells. Requires an opened deck.")]
-    async fn merge_cells(&self, Parameters(input): Parameters<MergeCellsInput>) -> String {
+    #[tool(
+        title = "Merge table cells",
+        description = "Merge a rectangular region of table cells. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn merge_cells(&self, Parameters(input): Parameters<MergeCellsInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1279,9 +1661,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Split a previously merged table cell back to individual cells. Requires an opened deck."
+        title = "Split table cell",
+        description = "Split a previously merged table cell back to individual cells. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn split_cell(&self, Parameters(input): Parameters<SplitCellInput>) -> String {
+    async fn split_cell(&self, Parameters(input): Parameters<SplitCellInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1300,9 +1685,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set column width or row height in a table. dimension: \"column\" or \"row\". Size in inches."
+        title = "Size table row or column",
+        description = "Set column width or row height in a table. dimension: \"column\" or \"row\". Size in inches.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_table_sizing(&self, Parameters(input): Parameters<SetTableSizingInput>) -> String {
+    async fn set_table_sizing(
+        &self,
+        Parameters(input): Parameters<SetTableSizingInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1332,8 +1723,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Set the text content of a table cell. Requires an opened deck.")]
-    async fn set_cell_text(&self, Parameters(input): Parameters<SetCellTextInput>) -> String {
+    #[tool(
+        title = "Set cell text",
+        description = "Set the text content of a table cell. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_cell_text(
+        &self,
+        Parameters(input): Parameters<SetCellTextInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1351,8 +1750,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Set the style (fill color) of a table cell. Requires an opened deck.")]
-    async fn set_cell_style(&self, Parameters(input): Parameters<SetCellStyleInput>) -> String {
+    #[tool(
+        title = "Set cell style",
+        description = "Set the style (fill color) of a table cell. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_cell_style(
+        &self,
+        Parameters(input): Parameters<SetCellStyleInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1377,9 +1784,15 @@ impl SlidesServer {
     // ─── Image tools ──────────────────────────────────────────────────────
 
     #[tool(
-        description = "Set crop on a picture shape. Values are percentage of image to crop from each side (0–100). Requires an opened deck."
+        title = "Crop image",
+        description = "Set crop on a picture shape. Values are percentage of image to crop from each side (0–100). Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_image_crop(&self, Parameters(input): Parameters<SetImageCropInput>) -> String {
+    async fn set_image_crop(
+        &self,
+        Parameters(input): Parameters<SetImageCropInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1403,12 +1816,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set rotation on a picture shape, in degrees clockwise. Requires an opened deck."
+        title = "Rotate image",
+        description = "Set rotation on a picture shape, in degrees clockwise. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn set_image_rotation(
         &self,
         Parameters(input): Parameters<SetImageRotationInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1429,9 +1845,12 @@ impl SlidesServer {
     // ─── Design tools ───────────────────────────────────────────────────────
 
     #[tool(
-        description = "List available color palettes with their swatches and intended tone. Read-only."
+        title = "List palettes",
+        description = "List available color palettes with their swatches and intended tone. Read-only.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_palettes(&self) -> String {
+    async fn list_palettes(&self) -> CallToolResult {
         let palettes: Vec<Value> = zavora_slide::palettes()
             .iter()
             .map(|p| {
@@ -1447,9 +1866,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "List available font pairings (heading + body font combinations). Read-only."
+        title = "List font pairings",
+        description = "List available font pairings (heading + body font combinations). Read-only.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_font_pairings(&self) -> String {
+    async fn list_font_pairings(&self) -> CallToolResult {
         let pairings: Vec<Value> = zavora_slide::font_pairings()
             .iter()
             .map(|fp| {
@@ -1462,12 +1884,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Apply a layout pattern to a slide (two_column, icon_rows, stat, quote, divider, image_caption). Populates shapes from parameters. Requires an opened deck."
+        title = "Apply layout pattern",
+        description = "Apply a layout pattern to a slide (two_column, icon_rows, stat, quote, divider, image_caption). Populates shapes from parameters. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
     async fn apply_layout_pattern(
         &self,
         Parameters(input): Parameters<ApplyLayoutPatternInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let pattern = match input.pattern.as_str() {
             "two_column" => zavora_slide::LayoutPattern::TwoColumn,
             "icon_rows" => zavora_slide::LayoutPattern::IconRows,
@@ -1507,9 +1932,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Lint a slide for design anti-patterns (text-only, centered body, too many fonts, undersized title). Read-only."
+        title = "Lint slide design",
+        description = "Lint a slide for design anti-patterns (text-only, centered body, too many fonts, undersized title). Read-only.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn lint_design(&self, Parameters(input): Parameters<SlideIndexInput>) -> String {
+    async fn lint_design(&self, Parameters(input): Parameters<SlideIndexInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1540,9 +1968,12 @@ impl SlidesServer {
     // ─── Extraction tools ───────────────────────────────────────────────────
 
     #[tool(
-        description = "Extract a structured JSON outline of the entire deck (titles, body paragraphs with level, tables as grids, shape text, alt-text, notes). Read-only."
+        title = "Extract deck outline",
+        description = "Extract a structured JSON outline of the entire deck (titles, body paragraphs with level, tables as grids, shape text, alt-text, notes). Read-only.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn extract_outline(&self, Parameters(input): Parameters<HandleInput>) -> String {
+    async fn extract_outline(&self, Parameters(input): Parameters<HandleInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1560,8 +1991,19 @@ impl SlidesServer {
 
     // ─── Hyperlink / metadata / notes / footer ──────────────────────────────
 
-    #[tool(description = "Set a hyperlink on a text run. Requires an opened deck.")]
-    async fn set_hyperlink(&self, Parameters(input): Parameters<SetHyperlinkInput>) -> String {
+    #[tool(
+        title = "Set run hyperlink",
+        description = "Link a text run to an http, https or mailto URL. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_hyperlink(
+        &self,
+        Parameters(input): Parameters<SetHyperlinkInput>,
+    ) -> CallToolResult {
+        if let Err(refused) = check_link_url(&input.url) {
+            return refused;
+        }
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1580,29 +2022,34 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set a click action on a shape (external URL or jump to slide). Requires an opened deck."
+        title = "Set shape click action",
+        description = "Set a click action on a shape: action_type \"url\" opens target (an http, https or mailto URL); \"jump\" goes to the slide whose zero-based index is target. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_click_action(&self, Parameters(input): Parameters<SetClickActionInput>) -> String {
+    async fn set_click_action(
+        &self,
+        Parameters(input): Parameters<SetClickActionInput>,
+    ) -> CallToolResult {
+        enum Action {
+            Url,
+            Jump(usize),
+        }
         let action = match input.action_type.as_str() {
-            "url" => zavora_slide_oxml::ClickAction::ExternalUrl {
-                r_id: format!("rIdClick{}", input.shape_idx),
+            "url" => match check_link_url(&input.target) {
+                Ok(()) => Action::Url,
+                Err(refused) => return refused,
             },
-            "jump" => {
-                let slide_num: usize = match input.target.parse() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return error(
-                            category::INVALID_INPUT,
-                            "target must be a slide number for 'jump'",
-                            "Provide e.g. \"2\" for slide 2.",
-                        )
-                    }
-                };
-                zavora_slide_oxml::ClickAction::JumpToSlide {
-                    r_id: format!("rIdSlide{slide_num}"),
-                    action: "ppaction://hlinksldjump".to_string(),
+            "jump" => match input.target.trim().parse::<usize>() {
+                Ok(index) => Action::Jump(index),
+                Err(_) => {
+                    return error(
+                        category::INVALID_INPUT,
+                        "target must be a zero-based slide index for 'jump'",
+                        "Provide e.g. \"2\" for the third slide.",
+                    )
                 }
-            }
+            },
             other => {
                 return error(
                     category::INVALID_INPUT,
@@ -1615,11 +2062,13 @@ impl SlidesServer {
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
-        let mut slide = match pres.slide_mut(input.slide) {
-            Ok(s) => s,
-            Err(e) => return engine_error(e),
+        let result = match action {
+            Action::Url => pres
+                .slide_mut(input.slide)
+                .and_then(|mut slide| slide.set_shape_hyperlink(input.shape_idx, &input.target)),
+            Action::Jump(target) => pres.set_shape_jump(input.slide, input.shape_idx, target),
         };
-        match slide.set_shape_click_action(input.shape_idx, &action) {
+        match result {
             Ok(()) => success(
                 "Set click action",
                 json!({"slide": input.slide, "shape_idx": input.shape_idx}),
@@ -1628,8 +2077,16 @@ impl SlidesServer {
         }
     }
 
-    #[tool(description = "Get document core properties (title, author, subject, etc.). Read-only.")]
-    async fn get_doc_properties(&self, Parameters(input): Parameters<HandleInput>) -> String {
+    #[tool(
+        title = "Get document properties",
+        description = "Get document core properties (title, author, subject, etc.). Read-only.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_doc_properties(
+        &self,
+        Parameters(input): Parameters<HandleInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1646,12 +2103,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Set document core properties (title, author, subject, keywords, comments, category). Only specified fields are updated."
+        title = "Set document properties",
+        description = "Set document core properties (title, author, subject, keywords, comments, category). Only specified fields are updated.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn set_doc_properties(
         &self,
         Parameters(input): Parameters<SetDocPropertiesInput>,
-    ) -> String {
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1669,8 +2129,13 @@ impl SlidesServer {
         success("Set document properties", json!({}))
     }
 
-    #[tool(description = "Set or hide footer on a slide. Requires an opened deck.")]
-    async fn set_footer(&self, Parameters(input): Parameters<SetFooterInput>) -> String {
+    #[tool(
+        title = "Set slide footer",
+        description = "Set or hide footer on a slide. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn set_footer(&self, Parameters(input): Parameters<SetFooterInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1695,9 +2160,15 @@ impl SlidesServer {
     // ─── Shape vocabulary ───────────────────────────────────────────────────
 
     #[tool(
-        description = "Add an autoshape by OOXML preset name (e.g. star5, heart, cloud, hexagon). Position/size in inches. Requires an opened deck."
+        title = "Add preset autoshape",
+        description = "Add an autoshape by OOXML preset name (e.g. star5, heart, cloud, hexagon). Position/size in inches. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_autoshape(&self, Parameters(input): Parameters<AddAutoshapeInput>) -> String {
+    async fn add_autoshape(
+        &self,
+        Parameters(input): Parameters<AddAutoshapeInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1720,9 +2191,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Add a connector shape (straight, elbow, curved). Position/size in inches. Requires an opened deck."
+        title = "Add connector",
+        description = "Add a connector shape (straight, elbow, curved). Position/size in inches. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_connector(&self, Parameters(input): Parameters<AddConnectorInput>) -> String {
+    async fn add_connector(
+        &self,
+        Parameters(input): Parameters<AddConnectorInput>,
+    ) -> CallToolResult {
         let conn_type = match input.connector_type.as_str() {
             "straight" => zavora_slide_oxml::ConnectorType::Straight,
             "elbow" => zavora_slide_oxml::ConnectorType::Elbow,
@@ -1757,9 +2234,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Add a freeform shape from a series of points. Position/size in inches. Requires an opened deck."
+        title = "Add freeform shape",
+        description = "Add a freeform shape from a series of points. Position/size in inches. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_freeform(&self, Parameters(input): Parameters<AddFreeformInput>) -> String {
+    async fn add_freeform(
+        &self,
+        Parameters(input): Parameters<AddFreeformInput>,
+    ) -> CallToolResult {
         if input.points.len() < 2 {
             return error(
                 category::INVALID_INPUT,
@@ -1793,9 +2276,12 @@ impl SlidesServer {
     // ─── Chart tools ────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Add a chart to a slide. Types: bar, column, line, pie, area, scatter. Position/size in inches."
+        title = "Add chart",
+        description = "Add a chart to a slide. Types: bar, column, line, pie, area, scatter. Position/size in inches.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_chart(&self, Parameters(input): Parameters<AddChartInput>) -> String {
+    async fn add_chart(&self, Parameters(input): Parameters<AddChartInput>) -> CallToolResult {
         let kind = match input.chart_type.as_str() {
             "bar" => zavora_slide::ChartKind::ClusteredBar,
             "column" => zavora_slide::ChartKind::ClusteredColumn,
@@ -1828,8 +2314,8 @@ impl SlidesServer {
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
-        // chart_index: count existing charts to assign unique index
-        let chart_idx = pres.slide_count();
+        // A chart index names the chart's parts; reusing one would replace another chart.
+        let chart_idx = pres.next_chart_index();
         let mut slide = match pres.slide_mut(input.slide) {
             Ok(s) => s,
             Err(e) => return engine_error(e),
@@ -1851,9 +2337,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Update the data (categories + series) of an existing chart. Requires an opened deck."
+        title = "Set chart data",
+        description = "Update the data (categories + series) of an existing chart. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_chart_data(&self, Parameters(input): Parameters<SetChartDataInput>) -> String {
+    async fn set_chart_data(
+        &self,
+        Parameters(input): Parameters<SetChartDataInput>,
+    ) -> CallToolResult {
         let series: Vec<(String, Vec<f64>)> = input
             .series
             .iter()
@@ -1879,11 +2371,12 @@ impl SlidesServer {
     // ─── Run tools ──────────────────────────────────────────────────────────
 
     #[tool(
-        description = "Add a run (text span) to a paragraph in a shape's text frame. \
-        Appends to the end of the paragraph. Optional formatting: bold, italic, size_pt, font, color. \
-        Requires an opened deck."
+        title = "Add text run",
+        description = "Add a run (text span) to a paragraph in a shape's text frame. Appends to the end of the paragraph. Optional formatting: bold, italic, size_pt, font, color. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_run(&self, Parameters(input): Parameters<AddRunInput>) -> String {
+    async fn add_run(&self, Parameters(input): Parameters<AddRunInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1922,7 +2415,15 @@ impl SlidesServer {
                     underline_style: None,
                     theme_color: None,
                 };
-                let _ = slide.format_run(input.shape_idx, input.para_idx, run_count - 1, &fmt);
+                if let Err(e) =
+                    slide.format_run(input.shape_idx, input.para_idx, run_count - 1, &fmt)
+                {
+                    return error(
+                        category::INVALID_INPUT,
+                        format!("Added the run but could not format it: {e}"),
+                        "Correct the formatting fields and call set_run_format on the new run.",
+                    );
+                }
             }
         }
         success(
@@ -1932,10 +2433,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Edit (replace) the text content of an existing run in a paragraph. \
-        The run's formatting is preserved. Requires an opened deck."
+        title = "Edit text run",
+        description = "Edit (replace) the text content of an existing run in a paragraph. The run's formatting is preserved. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn edit_run(&self, Parameters(input): Parameters<EditRunInput>) -> String {
+    async fn edit_run(&self, Parameters(input): Parameters<EditRunInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1954,10 +2457,12 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Delete a run (or line break) by index from a paragraph. \
-        Requires an opened deck."
+        title = "Delete text run",
+        description = "Delete a run (or line break) by index from a paragraph. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn delete_run(&self, Parameters(input): Parameters<DeleteRunInput>) -> String {
+    async fn delete_run(&self, Parameters(input): Parameters<DeleteRunInput>) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -1976,11 +2481,15 @@ impl SlidesServer {
     }
 
     #[tool(
-        description = "Insert a line break (<a:br/>) into a paragraph. If `position` is \
-        omitted, appends to the end; otherwise inserts at the given run index. \
-        Requires an opened deck."
+        title = "Add line break",
+        description = "Insert a line break (<a:br/>) into a paragraph. If `position` is omitted, appends to the end; otherwise inserts at the given run index. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
-    async fn add_line_break(&self, Parameters(input): Parameters<AddLineBreakInput>) -> String {
+    async fn add_line_break(
+        &self,
+        Parameters(input): Parameters<AddLineBreakInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -2001,12 +2510,15 @@ impl SlidesServer {
     // ─── Run formatting ─────────────────────────────────────────────────────
 
     #[tool(
-        description = "Set run formatting (character properties) on an existing run. Supports \
-        bold, italic, underline_style, size_pt, font, color (RGB hex), theme_color, \
-        strikethrough, baseline (superscript/subscript), and lang. All fields are optional; \
-        only specified ones are changed. Requires an opened deck."
+        title = "Format text run",
+        description = "Set run formatting (character properties) on an existing run. Supports bold, italic, underline_style, size_pt, font, color (RGB hex), theme_color, strikethrough, baseline (superscript/subscript), and lang. All fields are optional; only specified ones are changed. Requires an opened deck.",
+        output_schema = envelope_schema(),
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn set_run_format(&self, Parameters(input): Parameters<SetRunFormatInput>) -> String {
+    async fn set_run_format(
+        &self,
+        Parameters(input): Parameters<SetRunFormatInput>,
+    ) -> CallToolResult {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -2099,9 +2611,379 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("invalid base64: {e}"))
 }
 
-adk_mcp_sdk::mcp_2026_server! {
-    server: SlidesServer,
-    task_tools: ["render_slide", "diff_slide_render", "add_run", "edit_run", "delete_run", "set_run_format"],
-    approval_tools: [],
-    cache_ttl_ms: 60_000,
+/// Accept a link target only when it is an http, https or mailto URL: a `file:`
+/// or `javascript:` link in a shared deck runs on the machine of whoever clicks it.
+fn check_link_url(url: &str) -> Result<(), CallToolResult> {
+    let lower = url.trim().to_ascii_lowercase();
+    let allowed = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len());
+    if allowed && !url.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(error(
+            category::INVALID_INPUT,
+            format!("'{url}' is not an http, https or mailto URL"),
+            "Link to an http, https or mailto URL.",
+        ))
+    }
+}
+
+// ─── Resources ──────────────────────────────────────────────────────────────
+
+const CATALOG_TTL_MS: u64 = 60 * 60 * 1_000;
+
+/// The static catalogs: (uri, name, title, description).
+const CATALOG: &[(&str, &str, &str, &str)] = &[
+    (
+        "slides://catalog/templates",
+        "templates",
+        "Deck templates",
+        "Templates create_presentation accepts as format 'business:<id>'.",
+    ),
+    (
+        "slides://catalog/palettes",
+        "palettes",
+        "Color palettes",
+        "Palettes apply_layout_pattern accepts as palette_id.",
+    ),
+    (
+        "slides://catalog/font-pairings",
+        "font-pairings",
+        "Font pairings",
+        "Heading and body font pairs apply_layout_pattern accepts as font_pairing_id.",
+    ),
+];
+
+fn catalog_json(name: &str) -> Option<Value> {
+    Some(match name {
+        "templates" => json!({ "templates": crate::templates::catalog() }),
+        "palettes" => json!({
+            "palettes": zavora_slide::palettes().iter().map(|p| json!({
+                "id": p.id, "name": p.name, "tone": p.tone,
+                "primary": p.primary, "secondary": p.secondary,
+                "accent1": p.accent1, "accent2": p.accent2, "accent3": p.accent3,
+                "accent4": p.accent4, "accent5": p.accent5, "accent6": p.accent6,
+            })).collect::<Vec<_>>()
+        }),
+        "font-pairings" => json!({
+            "font_pairings": zavora_slide::font_pairings().iter().map(|fp| json!({
+                "id": fp.id, "name": fp.name, "heading": fp.heading, "body": fp.body,
+            })).collect::<Vec<_>>()
+        }),
+        _ => return None,
+    })
+}
+
+/// What a `slides://deck/...` URI names.
+#[derive(Debug, PartialEq, Eq)]
+enum DeckResource<'a> {
+    OutlineMarkdown(&'a str),
+    OutlineJson(&'a str),
+    SlidePng(&'a str, usize),
+}
+
+fn parse_deck_uri(uri: &str) -> Option<DeckResource<'_>> {
+    let rest = uri.strip_prefix("slides://deck/")?;
+    let (handle, what) = rest.split_once('/')?;
+    if handle.is_empty() {
+        return None;
+    }
+    match what {
+        "outline.md" => Some(DeckResource::OutlineMarkdown(handle)),
+        "outline.json" => Some(DeckResource::OutlineJson(handle)),
+        _ => {
+            let index = what.strip_prefix("slides/")?.strip_suffix(".png")?;
+            // Digits only: "+1" and " 1" parse as numbers but are not the URI the template names.
+            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(DeckResource::SlidePng(handle, index.parse().ok()?))
+        }
+    }
+}
+
+impl SlidesServer {
+    async fn read_deck_resource(
+        &self,
+        uri: &str,
+        resource: DeckResource<'_>,
+    ) -> Result<rmcp::model::ResourceContents, ErrorData> {
+        use base64::Engine;
+        use rmcp::model::ResourceContents;
+
+        let handle = match resource {
+            DeckResource::OutlineMarkdown(h)
+            | DeckResource::OutlineJson(h)
+            | DeckResource::SlidePng(h, _) => h,
+        };
+        let mut store = self.store.write().await;
+        let pres = store.get_mut(handle).ok_or_else(|| {
+            ErrorData::resource_not_found(
+                format!("no open presentation has handle '{handle}'"),
+                None,
+            )
+        })?;
+        Ok(match resource {
+            DeckResource::OutlineMarkdown(_) => {
+                ResourceContents::text(pres.to_markdown(), uri).with_mime_type("text/markdown")
+            }
+            DeckResource::OutlineJson(_) => {
+                let outline = serde_json::to_string(&zavora_slide::to_outline(pres))
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                ResourceContents::text(outline, uri).with_mime_type("application/json")
+            }
+            DeckResource::SlidePng(_, index) => {
+                let png = pres
+                    .render_slide(index, RenderFormat::Png)
+                    .map_err(|e| ErrorData::resource_not_found(e.to_string(), None))?;
+                ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(png), uri)
+                    .with_mime_type("image/png")
+            }
+        })
+    }
+}
+
+// ─── Protocol handler ───────────────────────────────────────────────────────
+
+impl ServerHandler for SlidesServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_tasks()
+                .build(),
+        )
+        .with_server_info(
+            Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+                .with_title("Slides")
+                .with_description("Create, edit, review and export PowerPoint (.pptx) decks.")
+                .with_website_url(env!("CARGO_PKG_REPOSITORY")),
+        )
+        .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all())
+            .with_ttl_ms(TOOLS_TTL_MS)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router.get(name).cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|capabilities| capabilities.supports_tasks());
+        if !(client_supports_tasks && TASK_TOOLS.contains(&request.name.as_ref())) {
+            return self
+                .tool_router
+                .call(ToolCallContext::new(self, request, context))
+                .await;
+        }
+        let server = self.clone();
+        let options = TaskOptions::new()
+            .with_ttl_ms(TASK_TTL_MS)
+            .with_poll_interval_ms(250)
+            .with_status_message(format!("Running {}", request.name));
+        let task = self.tasks.spawn(options, move |task_context| {
+            Box::pin(async move {
+                let call = server
+                    .tool_router
+                    .call(ToolCallContext::new(&server, request, context));
+                tokio::select! {
+                    _ = task_context.cancelled() => Err(TaskExit::Cancelled),
+                    result = call => match result {
+                        Ok(CallToolResponse::Complete(result)) => Ok(result),
+                        Ok(_) => Err(TaskExit::Error(ErrorData::internal_error(
+                            "a task tool returned a nested task or an input request",
+                            None,
+                        ))),
+                        Err(error) => Err(TaskExit::Error(error)),
+                    }
+                }
+            })
+        });
+        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.cancel_task(&request.task_id)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let resources = CATALOG
+            .iter()
+            .map(|(uri, name, title, description)| {
+                rmcp::model::Resource::new(*uri, *name)
+                    .with_title(*title)
+                    .with_description(*description)
+                    .with_mime_type("application/json")
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(resources)
+            .with_ttl_ms(CATALOG_TTL_MS)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        use rmcp::model::ResourceTemplate;
+        let templates = vec![
+            ResourceTemplate::new("slides://deck/{handle}/outline.md", "deck-outline-markdown")
+                .with_title("Deck outline (Markdown)")
+                .with_description("Titles, bullets and notes of an open deck, as Markdown.")
+                .with_mime_type("text/markdown"),
+            ResourceTemplate::new("slides://deck/{handle}/outline.json", "deck-outline-json")
+                .with_title("Deck outline (JSON)")
+                .with_description(
+                    "The structured outline of an open deck: titles, paragraphs with levels, \
+                     tables as grids, alt text and notes.",
+                )
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("slides://deck/{handle}/slides/{index}.png", "slide-preview")
+                .with_title("Slide preview")
+                .with_description("A PNG render of the slide at a zero-based index.")
+                .with_mime_type("image/png"),
+        ];
+        Ok(ListResourceTemplatesResult::with_all_items(templates)
+            .with_ttl_ms(CATALOG_TTL_MS)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        use rmcp::model::{ReadResourceResult, ResourceContents};
+
+        let uri = request.uri.as_str();
+        if let Some((_, name, _, _)) = CATALOG.iter().find(|(known, ..)| *known == uri) {
+            let body = catalog_json(name)
+                .ok_or_else(|| ErrorData::internal_error("catalog entry without data", None))?;
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                body.to_string(),
+                uri,
+            )
+            .with_mime_type("application/json")])
+            .with_ttl_ms(CATALOG_TTL_MS)
+            .with_cache_scope(CacheScope::Public)
+            .into());
+        }
+        let resource = parse_deck_uri(uri).ok_or_else(|| {
+            ErrorData::resource_not_found(format!("unknown resource '{uri}'"), None)
+        })?;
+        let contents = self.read_deck_resource(uri, resource).await?;
+        // A deck changes with every edit and belongs to whoever holds the handle.
+        Ok(ReadResourceResult::new(vec![contents])
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private)
+            .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deck_uris_parse_only_in_their_template_shape() {
+        assert_eq!(
+            parse_deck_uri("slides://deck/abc/outline.md"),
+            Some(DeckResource::OutlineMarkdown("abc"))
+        );
+        assert_eq!(
+            parse_deck_uri("slides://deck/abc/slides/12.png"),
+            Some(DeckResource::SlidePng("abc", 12))
+        );
+        for bad in [
+            "slides://deck//outline.md",
+            "slides://deck/abc/slides/+1.png",
+            "slides://deck/abc/slides/.png",
+            "slides://deck/abc/other",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(parse_deck_uri(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn links_must_be_web_or_mail() {
+        for good in [
+            "https://example.com",
+            "http://example.com/x",
+            "mailto:a@b.c",
+        ] {
+            assert!(check_link_url(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://",
+            "ftp://example.com",
+            "https://example.com/\nx",
+        ] {
+            assert!(check_link_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_tool_declares_annotations_a_title_and_the_envelope_schema() {
+        let tools = SlidesServer::tool_router().list_all();
+        assert_eq!(tools.len(), 71);
+        for tool in &tools {
+            let annotations = tool.annotations.as_ref().unwrap_or_else(|| {
+                panic!("{} has no annotations", tool.name);
+            });
+            assert!(annotations.read_only_hint.is_some(), "{}", tool.name);
+            assert_eq!(annotations.open_world_hint, Some(false), "{}", tool.name);
+            assert!(tool.title.is_some(), "{}", tool.name);
+            assert_eq!(
+                tool.output_schema.as_deref(),
+                Some(&*envelope_schema()),
+                "{}",
+                tool.name
+            );
+        }
+    }
 }

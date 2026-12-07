@@ -1,6 +1,6 @@
 server_id = "mcp_slides"
 display_name = "Slides"
-version = "0.1.1"
+version = "0.2.0"
 domain = "presentations"
 sdk_version = "0.2.0"
 risk_level = "high"
@@ -11,85 +11,8 @@ governance_gates = []
 environments = ["development", "staging", "production"]
 
 [[tools]]
-name = "create_presentation"
-description = "Create a new presentation. format: omit or 'blank' for a blank 16:9 deck, \\         or 'business:<pitch|quarterly_review|training|roadmap>' with an optional `data` object to \\         fill a template (see list_templates). Returns a handle."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "open_presentation"
-description = "Open an existing .pptx file from disk. Returns a handle. Faithful round-trip \\         on save if unedited; editing an opened deck currently rebuilds from extracted text (lossy)."
-risk_class = "file_code_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "save_presentation"
-description = "Save a presentation to disk as .pptx."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "close_presentation"
-description = "Close a presentation and free its memory."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "describe_presentation"
-description = "Describe a presentation: slide count (more detail in a later phase)."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "list_templates"
-description = "List available deck templates for create_presentation."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "add_slide"
-description = "Add a slide. layout: title, title_content (default), section_header, \\         two_content, blank. Returns the new slide index."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "duplicate_slide"
-description = "Duplicate the slide at `slide`; the copy is inserted right after it."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "delete_slide"
-description = "Delete the slide at `slide`."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "move_slide"
-description = "Move the slide at `from` to position `to`."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_slide_layout"
-description = "Validate a slide's intended layout name. Accepted: title, title_content, section_header, two_content, blank. Generated decks currently use one structural layout; use the content and design-pattern tools to arrange slide geometry."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_title"
-description = "Set the title text of a slide."
+name = "add_autoshape"
+description = "Add an autoshape by OOXML preset name (e.g. star5, heart, cloud, hexagon). Position/size in inches. Requires an opened deck."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
@@ -102,344 +25,8 @@ requires_approval = false
 credential_bindings = []
 
 [[tools]]
-name = "add_text_box"
-description = "Add a positioned text box (position/size in inches) with optional formatting."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_notes"
-description = "Set the speaker notes of a slide."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "format_text"
-description = "Apply character formatting (bold/italic/underline/size_pt) to a placeholder's \\         text (\"title\" or \"body\") on an opened slide, editing it in place."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "apply_theme"
-description = "Apply a theme to the deck: accent color (overrides accent1) and heading/body fonts."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_background"
-description = "Set a slide's background to a solid color (hex, e.g. \"#F5F5F5\") via `color`, \\         or to a stretched PNG/JPEG via `image_path`."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_slide_size"
-description = "Set the deck slide size: \"16:9\" (default), \"4:3\", or \"16:10\"."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "read_slide"
-description = "Read a slide: its shapes (kind + text) and speaker notes."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "to_markdown"
-description = "Get a markdown outline of the whole deck (titles, bullets, notes)."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "add_image"
-description = "Add an image (PNG/JPEG) to a slide at the given position/size in inches."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "add_shape"
-description = "Add an auto-shape: rect, round_rect, ellipse, triangle, arrow, line, callout. \\         Position/size in inches; optional fill/outline hex."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "add_table"
-description = "Add a table to a slide. Returns the table index for set_table_cell."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_table_cell"
-description = "Set the text of a table cell (table index from add_table)."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "render_slide"
-description = "Render a slide to an image file. format: 'png' (default) or 'svg'."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "save_pdf"
-description = "Export the whole deck to a PDF (one page per slide)."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "add_paragraph"
-description = "Add a paragraph to a shape's text frame. If `position` is omitted, \\         appends to the end; otherwise inserts at the given 0-based index. \\         Requires an opened deck (not a newly-created one)."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "delete_paragraph"
-description = "Delete a paragraph by index from a shape's text frame. \\         Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "move_paragraph"
-description = "Move (reorder) a paragraph within a shape's text frame. \\         Moves the paragraph at index `from` to index `to`. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_paragraph_format"
-description = "Set paragraph formatting properties: alignment, level, spacing, \\         line-spacing, bullet. All properties are optional; only specified ones are changed. \\         Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_autofit"
-description = "Set the text-frame autofit behavior on a shape. Modes: \\         \"none\" (text can overflow), \"shrink\" (shrink text on overflow), \\         \"resize\" (resize shape to fit text). Optional font_scale_pct for shrink mode. \\         Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_shape_geometry"
-description = "Set the position (left/top), size (width/height) in inches, and optional \\         rotation (degrees, clockwise) of a shape. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "delete_shape"
-description = "Delete a shape by index from a slide. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "reorder_shape"
-description = "Move a shape to a different z-order position within the slide. \\         Moves the shape at index `from` to index `to`. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_shape_fill"
-description = "Set the fill of a shape. fill_type: \"solid\" (requires color), \\         \"gradient\" (requires gradient_stops + optional gradient_angle_deg), \\         \"pattern\" (requires pattern_preset + pattern_fg + pattern_bg), or \"none\". \\         Color accepts RGB hex (\"#FF0000\") or theme name (\"accent1\"). Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_shape_line"
-description = "Set the outline (line) of a shape. line_type: \"styled\" (requires color + width_pt, \\         optional dash) or \"none\". Color accepts RGB hex or theme name. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "inspect_slide"
-description = "Inspect a slide's layout: returns element bounding boxes, kinds, \\         z-order, and findings (off-canvas, overlaps, margin violations, frame overflow, \\         zero-area). Deterministic. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "check_contrast"
-description = "Check WCAG contrast and minimum font size on a slide. Returns \\         per-run contrast findings and undersized-text flags. Deterministic. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "diff_slide_render"
-description = "Compare two render states of a slide and return a changed-region \\         summary. Pass render_a and render_b as base64-encoded PNG data (from render_slide). \\         Deterministic. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "table_add_row"
-description = "Add a row to a table. Appends at the bottom. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "table_remove_row"
-description = "Remove a row from a table by index. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "table_add_column"
-description = "Add a column to a table. Appends at the right. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "table_remove_column"
-description = "Remove a column from a table by index. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "merge_cells"
-description = "Merge a rectangular region of table cells. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "split_cell"
-description = "Split a previously merged table cell back to individual cells. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_table_sizing"
-description = "Set column width or row height in a table. dimension: \"column\" or \"row\". Size in inches."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_cell_text"
-description = "Set the text content of a table cell. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_cell_style"
-description = "Set the style (fill color) of a table cell. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_image_crop"
-description = "Set crop on a picture shape. Values are percentage of image to crop from each side (0–100). Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_image_rotation"
-description = "Set rotation on a picture shape, in degrees clockwise. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "list_palettes"
-description = "List available color palettes with their swatches and intended tone. Read-only."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "list_font_pairings"
-description = "List available font pairings (heading + body font combinations). Read-only."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "apply_layout_pattern"
-description = "Apply a layout pattern to a slide (two_column, icon_rows, stat, quote, divider, image_caption). Populates shapes from parameters. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "lint_design"
-description = "Lint a slide for design anti-patterns (text-only, centered body, too many fonts, undersized title). Read-only."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "extract_outline"
-description = "Extract a structured JSON outline of the entire deck (titles, body paragraphs with level, tables as grids, shape text, alt-text, notes). Read-only."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_hyperlink"
-description = "Set a hyperlink on a text run. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_click_action"
-description = "Set a click action on a shape (external URL or jump to slide). Requires an opened deck."
-risk_class = "external_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "get_doc_properties"
-description = "Get document core properties (title, author, subject, etc.). Read-only."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_doc_properties"
-description = "Set document core properties (title, author, subject, keywords, comments, category). Only specified fields are updated."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "set_footer"
-description = "Set or hide footer on a slide. Requires an opened deck."
-risk_class = "internal_write"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "add_autoshape"
-description = "Add an autoshape by OOXML preset name (e.g. star5, heart, cloud, hexagon). Position/size in inches. Requires an opened deck."
+name = "add_chart"
+description = "Add a chart to a slide. Types: bar, column, line, pie, area, scatter. Position/size in inches."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
@@ -459,8 +46,295 @@ requires_approval = false
 credential_bindings = []
 
 [[tools]]
-name = "add_chart"
-description = "Add a chart to a slide. Types: bar, column, line, pie, area, scatter. Position/size in inches."
+name = "add_image"
+description = "Add a PNG or JPEG image from inside an allowed directory to a slide at the given position and size in inches."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_line_break"
+description = "Insert a line break (<a:br/>) into a paragraph. If `position` is omitted, appends to the end; otherwise inserts at the given run index. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_paragraph"
+description = "Add a paragraph to a shape's text frame. If `position` is omitted, appends to the end; otherwise inserts at the given 0-based index. Requires an opened deck (not a newly-created one)."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_run"
+description = "Add a run (text span) to a paragraph in a shape's text frame. Appends to the end of the paragraph. Optional formatting: bold, italic, size_pt, font, color. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_shape"
+description = "Add an auto-shape: rect, round_rect, ellipse, triangle, arrow, line, callout. Position/size in inches; optional fill/outline hex."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_slide"
+description = "Add a slide. layout: title, title_content (default), section_header, two_content, blank. Returns the new slide index."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_table"
+description = "Add a table to a slide. Returns the table index for set_table_cell."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "add_text_box"
+description = "Add a positioned text box (position/size in inches) with optional formatting."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "apply_layout_pattern"
+description = "Apply a layout pattern to a slide (two_column, icon_rows, stat, quote, divider, image_caption). Populates shapes from parameters. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "apply_theme"
+description = "Apply a theme to the deck: accent color (overrides accent1) and heading/body fonts."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "check_contrast"
+description = "Check WCAG contrast and minimum font size on a slide. Returns per-run contrast findings and undersized-text flags. Deterministic. Requires an opened deck."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "close_presentation"
+description = "Close a presentation and free its memory."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "create_presentation"
+description = "Create a new presentation. format: omit or 'blank' for a blank 16:9 deck, or 'business:<pitch|quarterly_review|training|roadmap>' with an optional `data` object to fill a template (see list_templates). Returns a handle for the other tools. A handle lasts until close_presentation, 30 minutes without use, or 25 newer decks being open."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "delete_paragraph"
+description = "Delete a paragraph by index from a shape's text frame. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "delete_run"
+description = "Delete a run (or line break) by index from a paragraph. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "delete_shape"
+description = "Delete a shape by index from a slide. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "delete_slide"
+description = "Delete the slide at `slide`."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "describe_presentation"
+description = "Describe a presentation: its slide count."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "diff_slide_render"
+description = "Compare two render states of a slide and return a changed-region summary. Pass render_a and render_b as base64-encoded PNG data (from render_slide). Deterministic."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "duplicate_slide"
+description = "Duplicate the slide at `slide`; the copy is inserted right after it."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "edit_run"
+description = "Edit (replace) the text content of an existing run in a paragraph. The run's formatting is preserved. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "extract_outline"
+description = "Extract a structured JSON outline of the entire deck (titles, body paragraphs with level, tables as grids, shape text, alt-text, notes). Read-only."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "format_text"
+description = "Apply character formatting (bold/italic/underline/size_pt) to a placeholder's text (\"title\" or \"body\") on an opened slide, editing it in place."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "get_doc_properties"
+description = "Get document core properties (title, author, subject, etc.). Read-only."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "inspect_slide"
+description = "Inspect a slide's layout: returns element bounding boxes, kinds, z-order, and findings (off-canvas, overlaps, margin violations, frame overflow, zero-area). Deterministic. Requires an opened deck."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "lint_design"
+description = "Lint a slide for design anti-patterns (text-only, centered body, too many fonts, undersized title). Read-only."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "list_font_pairings"
+description = "List available font pairings (heading + body font combinations). Read-only."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "list_palettes"
+description = "List available color palettes with their swatches and intended tone. Read-only."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "list_templates"
+description = "List available deck templates for create_presentation."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "merge_cells"
+description = "Merge a rectangular region of table cells. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "move_paragraph"
+description = "Move (reorder) a paragraph within a shape's text frame. Moves the paragraph at index `from` to index `to`. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "move_slide"
+description = "Move the slide at `from` to position `to`."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "open_presentation"
+description = "Open an existing .pptx inside an allowed directory. Returns a handle (see create_presentation for its lifetime). Saving an unedited deck reproduces it byte for byte; edits change only the slides they touch, though adding an image or background to an opened slide rebuilds that slide from its text."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "read_slide"
+description = "Read a slide: its shapes (kind + text) and speaker notes."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "render_slide"
+description = "Render a slide as 'png' (default) or 'svg'. With output_path, writes the image inside an allowed directory (overwrite: true to replace a file); without it, returns the image inline."
+risk_class = "file_code_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "reorder_shape"
+description = "Move a shape to a different z-order position within the slide. Moves the shape at index `from` to index `to`. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "save_pdf"
+description = "Export the whole deck as a PDF (one page per slide) inside an allowed directory. Refuses to replace an existing file unless overwrite is true."
+risk_class = "file_code_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "save_presentation"
+description = "Save a presentation as .pptx inside an allowed directory. Refuses to replace an existing file unless overwrite is true. The file is written whole or not at all."
+risk_class = "file_code_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_autofit"
+description = "Set the text-frame autofit behavior on a shape. Modes: \"none\" (text can overflow), \"shrink\" (shrink text on overflow), \"resize\" (resize shape to fit text). Optional font_scale_pct for shrink mode. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_background"
+description = "Set a slide's background to a solid color (hex, e.g. \"#F5F5F5\") via `color`, or to a stretched PNG/JPEG from inside an allowed directory via `image_path`."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_cell_style"
+description = "Set the style (fill color) of a table cell. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_cell_text"
+description = "Set the text content of a table cell. Requires an opened deck."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
@@ -473,36 +347,162 @@ requires_approval = false
 credential_bindings = []
 
 [[tools]]
-name = "add_run"
-description = "Add a run (text span) to a paragraph in a shape's text frame. \\         Appends to the end of the paragraph. Optional formatting: bold, italic, size_pt, font, color. \\         Requires an opened deck."
+name = "set_click_action"
+description = "Set a click action on a shape: action_type \"url\" opens target (an http, https or mailto URL); \"jump\" goes to the slide whose zero-based index is target. Requires an opened deck."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
-name = "edit_run"
-description = "Edit (replace) the text content of an existing run in a paragraph. \\         The run's formatting is preserved. Requires an opened deck."
-risk_class = "read_only"
-requires_approval = false
-credential_bindings = []
-
-[[tools]]
-name = "delete_run"
-description = "Delete a run (or line break) by index from a paragraph. \\         Requires an opened deck."
+name = "set_doc_properties"
+description = "Set document core properties (title, author, subject, keywords, comments, category). Only specified fields are updated."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
-name = "add_line_break"
-description = "Insert a line break (<a:br/>) into a paragraph. If `position` is \\         omitted, appends to the end; otherwise inserts at the given run index. \\         Requires an opened deck."
+name = "set_footer"
+description = "Set or hide footer on a slide. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_hyperlink"
+description = "Link a text run to an http, https or mailto URL. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_image_crop"
+description = "Set crop on a picture shape. Values are percentage of image to crop from each side (0–100). Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_image_rotation"
+description = "Set rotation on a picture shape, in degrees clockwise. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_notes"
+description = "Set the speaker notes of a slide."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_paragraph_format"
+description = "Set paragraph formatting properties: alignment, level, spacing, line-spacing, bullet. All properties are optional; only specified ones are changed. Requires an opened deck."
 risk_class = "internal_write"
 requires_approval = false
 credential_bindings = []
 
 [[tools]]
 name = "set_run_format"
-description = "Set run formatting (character properties) on an existing run. Supports \\         bold, italic, underline_style, size_pt, font, color (RGB hex), theme_color, \\         strikethrough, baseline (superscript/subscript), and lang. All fields are optional; \\         only specified ones are changed. Requires an opened deck."
+description = "Set run formatting (character properties) on an existing run. Supports bold, italic, underline_style, size_pt, font, color (RGB hex), theme_color, strikethrough, baseline (superscript/subscript), and lang. All fields are optional; only specified ones are changed. Requires an opened deck."
 risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_shape_fill"
+description = "Set the fill of a shape. fill_type: \"solid\" (requires color), \"gradient\" (requires gradient_stops + optional gradient_angle_deg), \"pattern\" (requires pattern_preset + pattern_fg + pattern_bg), or \"none\". Color accepts RGB hex (\"#FF0000\") or theme name (\"accent1\"). Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_shape_geometry"
+description = "Set the position (left/top), size (width/height) in inches, and optional rotation (degrees, clockwise) of a shape. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_shape_line"
+description = "Set the outline (line) of a shape. line_type: \"styled\" (requires color + width_pt, optional dash) or \"none\". Color accepts RGB hex or theme name. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_slide_layout"
+description = "Validate a slide's intended layout name. Accepted: title, title_content, section_header, two_content, blank. Generated decks currently use one structural layout; use the content and design-pattern tools to arrange slide geometry."
+risk_class = "read_only"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_slide_size"
+description = "Set the deck slide size: \"16:9\" (default), \"4:3\", or \"16:10\"."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_table_cell"
+description = "Set the text of a table cell (table index from add_table)."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_table_sizing"
+description = "Set column width or row height in a table. dimension: \"column\" or \"row\". Size in inches."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "set_title"
+description = "Set the title text of a slide."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "split_cell"
+description = "Split a previously merged table cell back to individual cells. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "table_add_column"
+description = "Add a column to a table. Appends at the right. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "table_add_row"
+description = "Add a row to a table. Appends at the bottom. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "table_remove_column"
+description = "Remove a column from a table by index. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "table_remove_row"
+description = "Remove a row from a table by index. Requires an opened deck."
+risk_class = "internal_write"
+requires_approval = false
+credential_bindings = []
+
+[[tools]]
+name = "to_markdown"
+description = "Get a markdown outline of the whole deck (titles, bullets, notes)."
+risk_class = "read_only"
 requires_approval = false
 credential_bindings = []

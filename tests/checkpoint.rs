@@ -16,6 +16,7 @@ impl Server {
     fn start() -> Self {
         let bin = env!("CARGO_BIN_EXE_slides-mcp-server");
         let mut child = Command::new(bin)
+            .env("SLIDES_MCP_ALLOWED_DIRS", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -78,7 +79,7 @@ fn create_save_reopen_and_unknown_handle() {
     let saved = s.call(
         3,
         "save_presentation",
-        json!({"handle": handle, "output_path": out.to_str().unwrap()}),
+        json!({"handle": handle, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
 
@@ -161,7 +162,7 @@ fn full_authoring_flow() {
     let saved = s.call(
         11,
         "save_presentation",
-        json!({"handle": h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
@@ -224,7 +225,7 @@ fn visuals_flow() {
     let saved = s.call(
         9,
         "save_presentation",
-        json!({"handle": h, "output_path": out.to_str().unwrap()}),
+        json!({"handle": h, "output_path": out.to_str().unwrap(), "overwrite": true}),
     );
     assert_eq!(saved["status"], "success");
     let pkg = zavora_slide_opc::OpcPackage::open(&out).unwrap();
