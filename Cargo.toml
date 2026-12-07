@@ -35,12 +35,3 @@ rmcp = { version = "3.12.1", default-features = false, features = ["client", "se
 zavora-slide-opc = "0.2.0"
 
 [workspace]
-
-# LOCAL OVERRIDE — remove this whole section before `cargo publish`.
-# It builds against the unreleased zavora-slide 0.2.0 in the sibling checkout.
-# Publish zavora-slide 0.2.0 first, delete these lines, then run
-# `cargo update -p zavora-slide` and publish this crate.
-[patch.crates-io]
-zavora-slide = { path = "../zavora-slide/crates/zavora-slide" }
-zavora-slide-oxml = { path = "../zavora-slide/crates/zavora-slide-oxml" }
-zavora-slide-opc = { path = "../zavora-slide/crates/zavora-slide-opc" }

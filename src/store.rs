@@ -4,7 +4,8 @@
 //! entry's `last_used`; capacity is enforced by LRU eviction and stale entries
 //! are swept after a TTL of inactivity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,9 @@ const TTL: Duration = Duration::from_secs(30 * 60);
 struct Entry {
     pres: Presentation,
     last_used: Instant,
+    /// Files this handle may replace without `overwrite`: the one it was opened from and the
+    /// ones it has written.
+    owned: HashSet<PathBuf>,
 }
 
 pub struct PresentationStore {
@@ -38,6 +42,11 @@ impl PresentationStore {
     /// Insert a presentation, returning its new UUID handle. Sweeps stale
     /// entries first, then evicts the least-recently-used entry if at capacity.
     pub fn insert(&mut self, pres: Presentation) -> String {
+        self.insert_from(pres, None)
+    }
+
+    /// Insert a presentation opened from `source`, which the handle may later save over.
+    pub fn insert_from(&mut self, pres: Presentation, source: Option<PathBuf>) -> String {
         self.sweep();
         if self.map.len() >= self.capacity {
             self.evict_lru();
@@ -48,9 +57,24 @@ impl PresentationStore {
             Entry {
                 pres,
                 last_used: Instant::now(),
+                owned: source.into_iter().collect(),
             },
         );
         handle
+    }
+
+    /// Whether `handle` opened or wrote `path`, and so may replace it without `overwrite`.
+    pub fn owns(&self, handle: &str, path: &Path) -> bool {
+        self.map
+            .get(handle)
+            .is_some_and(|entry| entry.owned.contains(path))
+    }
+
+    /// Record that `handle` wrote `path`.
+    pub fn record_write(&mut self, handle: &str, path: PathBuf) {
+        if let Some(entry) = self.map.get_mut(handle) {
+            entry.owned.insert(path);
+        }
     }
 
     /// Borrow a presentation mutably, refreshing its `last_used` timestamp.
@@ -58,6 +82,11 @@ impl PresentationStore {
         let entry = self.map.get_mut(handle)?;
         entry.last_used = Instant::now();
         Some(&mut entry.pres)
+    }
+
+    /// Whether `handle` names an open presentation.
+    pub fn contains(&self, handle: &str) -> bool {
+        self.map.contains_key(handle)
     }
 
     /// Remove a presentation; returns true if it existed.
@@ -118,6 +147,18 @@ mod tests {
         assert!(s.remove(&h));
         assert!(!s.remove(&h));
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn a_handle_owns_its_source_and_what_it_wrote() {
+        let mut s = PresentationStore::new();
+        let h = s.insert_from(Presentation::new(), Some(PathBuf::from("/d/a.pptx")));
+        assert!(s.owns(&h, Path::new("/d/a.pptx")));
+        assert!(!s.owns(&h, Path::new("/d/b.pptx")));
+        s.record_write(&h, PathBuf::from("/d/b.pptx"));
+        assert!(s.owns(&h, Path::new("/d/b.pptx")));
+        let other = s.insert(Presentation::new());
+        assert!(!s.owns(&other, Path::new("/d/a.pptx")));
     }
 
     #[test]

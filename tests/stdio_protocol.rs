@@ -259,6 +259,28 @@ fn stateless_requests_write_read_and_refuse_inside_the_allowed_directory() {
         "set_title",
         json!({ "handle": handle, "slide": 0, "text": "Quarterly review" }),
     ));
+    // A JPEG and a footer on a deck that was never saved: the picture's part needs a content
+    // type (a .jpg with only a jpeg default made PowerPoint repair the file), and the footer
+    // needs a placeholder the new deck did not have.
+    std::fs::write(dir.0.join("photo.jpg"), include_bytes!("fixtures/tiny.jpg")).unwrap();
+    let picture = server.call(
+        "add_image",
+        json!({ "handle": handle, "slide": 0, "image_path": "photo.jpg",
+                "x_in": 1, "y_in": 1, "w_in": 2, "h_in": 2 }),
+    );
+    assert_eq!(assert_ok(&picture)["shape_idx"], json!(1));
+    assert_ok(&server.call(
+        "set_footer",
+        json!({ "handle": handle, "slide": 0, "text": "Draft" }),
+    ));
+    let read = server.call("read_slide", json!({ "handle": handle, "slide": 0 }));
+    let kinds: Vec<Value> = assert_ok(&read)["shapes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|shape| shape["kind"].clone())
+        .collect();
+    assert_eq!(kinds, [json!("title"), json!("picture"), json!("ftr")]);
     let saved = server.call(
         "save_presentation",
         json!({ "handle": handle, "output_path": "review.pptx" }),
@@ -270,13 +292,58 @@ fn stateless_requests_write_read_and_refuse_inside_the_allowed_directory() {
         "relative to the allowed dir"
     );
     let first_bytes = std::fs::read(&saved_path).unwrap();
+    let package =
+        zavora_slide_opc::OpcPackage::from_reader(std::io::Cursor::new(first_bytes.clone()))
+            .unwrap();
+    for part in package.part_names() {
+        assert!(
+            package.content_types.content_type_for(part).is_some(),
+            "{part} has no content type"
+        );
+    }
+    let jpeg = package
+        .part_names()
+        .find(|part| part.starts_with("/ppt/media/"))
+        .expect("the picture's media part");
+    assert_eq!(
+        package.content_types.content_type_for(jpeg),
+        Some("image/jpeg")
+    );
 
-    // Refusals: an existing file without overwrite, a path outside, a wrong extension.
+    // The deck's own last save is replaced without overwrite, and says so.
     let again = server.call(
         "save_presentation",
         json!({ "handle": handle, "output_path": "review.pptx" }),
     );
-    assert_tool_error(&again, "already_exists");
+    assert_eq!(assert_ok(&again)["replaced_existing"], json!(true));
+    let first_bytes = std::fs::read(&saved_path).unwrap();
+
+    // Refusals: a file this handle neither opened nor wrote, the same file from another handle,
+    // a path outside, a wrong extension.
+    std::fs::write(dir.0.join("someone-else.pptx"), b"theirs").unwrap();
+    let foreign_file = server.call(
+        "save_presentation",
+        json!({ "handle": handle, "output_path": "someone-else.pptx" }),
+    );
+    let refused = assert_tool_error(&foreign_file, "already_exists");
+    assert!(
+        refused["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("overwrite: true"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join("someone-else.pptx")).unwrap(),
+        b"theirs"
+    );
+    let other = server.call("create_presentation", json!({}));
+    let other = assert_ok(&other)["handle"].as_str().unwrap().to_string();
+    let clobber = server.call(
+        "save_presentation",
+        json!({ "handle": other, "output_path": "review.pptx" }),
+    );
+    assert_tool_error(&clobber, "already_exists");
     assert_eq!(std::fs::read(&saved_path).unwrap(), first_bytes);
     let escaped = server.call(
         "save_presentation",

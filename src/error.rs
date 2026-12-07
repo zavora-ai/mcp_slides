@@ -17,10 +17,28 @@ pub mod category {
     pub const ALREADY_EXISTS: &str = "already_exists";
 }
 
+/// What to do about an index the engine could not find, by what the message names.
+fn index_suggestion(message: &str) -> &'static str {
+    if message.contains("slide index") || message.contains("the deck has") {
+        "Use a slide index from 0 to slide_count - 1; describe_presentation gives slide_count."
+    } else if message.contains("run index") || message.contains("paragraph") {
+        "Call read_slide: it lists each shape's paragraphs and runs in the order para_idx and \
+         run_idx count them."
+    } else if message.contains("shape")
+        || message.contains("chart")
+        || message.contains("table")
+        || message.contains("picture")
+    {
+        "Call read_slide to list the slide's shapes with their shape_idx and kind."
+    } else {
+        "Check the handle and the indices against read_slide and describe_presentation."
+    }
+}
+
 /// Classify a `SlideError` into a `(category, suggestion)` pair.
 fn classify(e: &SlideError) -> (&'static str, &'static str) {
     match e {
-        SlideError::NotFound(_) => (category::NOT_FOUND, "Check the handle or slide index."),
+        SlideError::NotFound(message) => (category::NOT_FOUND, index_suggestion(message)),
         SlideError::Opc(OpcError::LimitExceeded(_)) => (
             category::CAPACITY_EXCEEDED,
             "The file expands beyond the server's limits; it may be malformed or hostile.",
@@ -29,10 +47,18 @@ fn classify(e: &SlideError) -> (&'static str, &'static str) {
             category::IO_ERROR,
             "Verify the file is a valid .pptx and readable.",
         ),
-        SlideError::InvalidInput(_) => (category::INVALID_INPUT, "Check the tool parameters."),
+        SlideError::InvalidInput(message)
+            if message.contains("index") || message.contains("no text frame") =>
+        {
+            (category::INVALID_INPUT, index_suggestion(message))
+        }
+        SlideError::InvalidInput(_) => (
+            category::INVALID_INPUT,
+            "Correct the value the message names and call the tool again.",
+        ),
         SlideError::Unsupported(_) => (
             category::ENGINE_UNSUPPORTED,
-            "This capability is not yet available.",
+            "The engine cannot do this for this deck; the message says why.",
         ),
         SlideError::Oxml(_) => (
             category::IO_ERROR,
@@ -52,16 +78,21 @@ pub fn path_error(e: PathError) -> CallToolResult {
     let (cat, suggestion) = match &e {
         PathError::NoAllowedDirectory | PathError::OutsideAllowed { .. } => (
             category::ACCESS_DENIED,
-            "Use a path inside an allowed directory, or ask the user to allow the directory \
-             (SLIDES_MCP_ALLOWED_DIRS or --allow-dir).",
+            "Use a path inside an allowed directory, or ask the user to allow the directory: \
+             set the SLIDES_MCP_ALLOWED_DIRS environment variable (directories separated like \
+             PATH) or pass --allow-dir when starting the server.",
         ),
         PathError::Symlink(_) | PathError::NotAFile(_) => {
             (category::ACCESS_DENIED, "Name a regular file directly.")
         }
-        PathError::NotFound(_) => (category::NOT_FOUND, "Check the path."),
+        PathError::NotFound(_) => (
+            category::NOT_FOUND,
+            "Check the path; a relative path is taken from the first allowed directory.",
+        ),
         PathError::AlreadyExists(_) => (
             category::ALREADY_EXISTS,
-            "Pass overwrite: true to replace the file, or choose another path.",
+            "Pass overwrite: true to replace the file, or choose another path. A file the deck \
+             was opened from, or one this handle wrote, is replaced without it.",
         ),
         PathError::WrongExtension { .. } => (
             category::INVALID_INPUT,

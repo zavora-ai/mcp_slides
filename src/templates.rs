@@ -31,14 +31,18 @@ fn bullets(items: &[String]) -> Vec<Bullet> {
     items.iter().map(|t| Bullet::new(t.clone())).collect()
 }
 
-/// Build a deck for a `business:<name>` format. Returns None if unknown.
-pub fn build(name: &str, data: &Value) -> Option<Presentation> {
+/// Build a deck for a `business:<name>` format. Returns `Ok(None)` for an unknown template.
+///
+/// # Errors
+///
+/// Returns [`zavora_slide::SlideError::InvalidInput`] when `data.accent` is not a hex colour.
+pub fn build(name: &str, data: &Value) -> Result<Option<Presentation>, zavora_slide::SlideError> {
     let mut p = Presentation::new();
     if let Some(accent) = data.get("accent").and_then(Value::as_str) {
         p.apply_theme(&ThemeSpec {
             accent: Some(accent.to_string()),
             ..Default::default()
-        });
+        })?;
     }
     match name {
         "pitch" => {
@@ -78,9 +82,9 @@ pub fn build(name: &str, data: &Value) -> Option<Presentation> {
             bullet_slide(&mut p, "Next", &list(data, "next"));
             bullet_slide(&mut p, "Later", &list(data, "later"));
         }
-        _ => return None,
+        _ => return Ok(None),
     }
-    Some(p)
+    Ok(Some(p))
 }
 
 fn title_slide(p: &mut Presentation, title: &str, subtitle: &str) {
@@ -132,18 +136,21 @@ mod tests {
     #[test]
     fn builds_known_templates() {
         for name in ["pitch", "quarterly_review", "training", "roadmap"] {
-            let p = build(name, &json!({})).unwrap();
+            let p = build(name, &json!({})).unwrap().unwrap();
             assert!(p.slide_count() >= 4, "{name} should have >=4 slides");
         }
-        assert!(build("unknown", &json!({})).is_none());
+        assert!(build("unknown", &json!({})).unwrap().is_none());
+        // A colour the theme cannot hold is refused, not written into the theme part.
+        assert!(build("pitch", &json!({"accent": "not-a-colour"})).is_err());
     }
 
     #[test]
     fn fills_data() {
         let p = build(
             "pitch",
-            &json!({"company": "Acme", "problem": ["slow", "costly"]}),
+            &json!({"company": "Acme", "problem": ["slow", "costly"], "accent": "#0F766E"}),
         )
+        .unwrap()
         .unwrap();
         // title + 4 section slides
         assert_eq!(p.slide_count(), 5);

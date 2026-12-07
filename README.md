@@ -35,7 +35,10 @@ The server reads and writes files only inside the directories it is allowed to u
 | Neither set | The working directory is allowed — unless it is the file-system root, as it is for clients that launch servers from `/`. Then no directory is allowed and every file tool explains how to allow one. |
 | `RUST_LOG` | Log level for the diagnostics written to stderr (default `warn`). |
 
-A relative path in a tool call is taken from the first allowed directory.
+A relative path in a tool call is taken from the first allowed directory. A path outside them
+is refused with an error naming both `SLIDES_MCP_ALLOWED_DIRS` and `--allow-dir`; a program
+that launches the server for you, and so has no command line to change, sets the variable in
+the server's environment.
 
 | Limit | Default |
 |---|---|
@@ -245,6 +248,47 @@ A failed call sets `isError: true`. Error categories: `not_found`, `invalid_inpu
 `access_denied`, `already_exists`, `capacity_exceeded`, `io_error`, `engine_unsupported`.
 `render_slide` without `output_path` adds the image as an `image` content block.
 
+### Addressing
+
+| Index | Meaning |
+|---|---|
+| `slide` | Zero-based position in the deck. |
+| `shape_idx` | Zero-based position among the slide's shapes, pictures, tables, charts, connectors and groups, in drawing order. `read_slide` lists every shape with its `shape_idx`, kind, text, paragraphs, runs and position; every tool that adds a shape returns its `shape_idx`. Deleting or reordering a shape shifts the indices after it. |
+| `para_idx`, `run_idx` | Zero-based paragraph of a shape and run of a paragraph, as `read_slide` lists them. |
+| `table` (`set_table_cell` only) | The id `add_table` returns. Every other table tool takes the table's `shape_idx`. |
+
+A new deck and an opened deck take the same edits; nothing needs a save and reopen first.
+`set_chart_data` takes the chart's `shape_idx`. `set_footer` adds a footer placeholder to a
+slide that has none. `add_text_box` makes each line of its text a paragraph; other text
+tools write the text as given. `set_slide_layout` checks a layout name and does not change
+the slide (`changed: false` in its result). A tool that cannot apply to the shape it names
+says why, for example `set_image_rotation` on a table.
+
+### Previews
+
+`render_slide`, `save_pdf` and the `slides/{index}.png` resource draw the slide from the deck
+itself, new or opened:
+
+| Drawn | Not drawn |
+|---|---|
+| Text with its size, weight, colour, alignment, bullets, levels and line breaks | Per-run formatting inside a paragraph: a paragraph is drawn in its first run's formatting |
+| Preset shapes, freeforms and connectors with solid and gradient fills and outlines; a pattern fill as its foreground colour | Groups, SmartArt and embedded objects |
+| Pictures, with crop and rotation; solid and picture backgrounds | Linked pictures |
+| Tables, with cell fills, merges, and a header row and banding in the default table style's colours whatever style the table names | Shadows, glow, 3-D and other effects |
+| Bar, column, line, area, pie, doughnut and scatter charts from their cached values | Radar and bubble charts (drawn as a labelled box) |
+| | Theme fonts (drawn in a sans-serif face); italic in the default face, which has no italic |
+| | Clickable links in the PDF |
+
+A rendering result lists the shapes it could not draw under `not_drawn`, as
+`"shape 3: a group (its shapes are not drawn)"`. PowerPoint is the reference for the saved
+file; the preview is for checking layout and content.
+
+### Saving and overwriting
+
+`save_presentation`, `save_pdf` and `render_slide` replace an existing file without
+`overwrite` only when the same handle opened that file or wrote it earlier. Any other
+existing file needs `overwrite: true`. Each result reports `replaced_existing`.
+
 ## Resources
 
 | URI | Content |
@@ -273,8 +317,8 @@ The assistant calls `create_presentation`, then `add_slide` and `set_title` for 
 **Prompt:** "Open board-deck.pptx and shorten the text on slide 4"
 
 `open_presentation` returns a handle and a slide count. `read_slide` shows what is there, then
-`edit_run` changes the text of one run, then `save_presentation` with `overwrite: true` writes
-it back.
+`edit_run` changes the text of one run, then `save_presentation` writes it back to the file it
+was opened from.
 
 Editing is addressed by index — `slide`, then `shape_idx`, then `para_idx` and `run_idx` — so a
 change names the thing it applies to rather than matching on text.
@@ -293,7 +337,7 @@ covers the rest: text overflowing its shape, elements off the slide, inconsisten
 |---|---|
 | Paths | Resolved with symbolic links and `..` before the check; anything outside the allowed directories is refused with `access_denied`. |
 | Symbolic links | Followed for reads only when the target is inside an allowed directory; never written through. |
-| Overwrites | `save_presentation`, `save_pdf` and `render_slide` refuse an existing file unless `overwrite: true`, and write through a temporary file and a rename, so a failed save leaves the old file intact. |
+| Overwrites | `save_presentation`, `save_pdf` and `render_slide` refuse an existing file unless `overwrite: true` or the handle opened or wrote that file, and write through a temporary file and a rename, so a failed save leaves the old file intact. |
 | Extensions | Writes must end in `.pptx`, `.pdf`, `.png` or `.svg` as the tool produces. |
 | Hostile decks | Size-checked before reading and opened within package limits, so ZIP bombs and oversized parts are refused; a slide listed twice is refused; external picture links are never read or fetched. |
 | Images | Embedded only when the bytes are a PNG or JPEG image, whatever the extension. |

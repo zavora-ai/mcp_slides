@@ -16,7 +16,10 @@ pub enum PathError {
          directories this server may use"
     )]
     NoAllowedDirectory,
-    #[error("'{path}' is outside the allowed directories ({allowed})")]
+    #[error(
+        "'{path}' is outside the allowed directories ({allowed}); the user can allow another \
+         directory with SLIDES_MCP_ALLOWED_DIRS or --allow-dir"
+    )]
     OutsideAllowed { path: String, allowed: String },
     #[error("'{0}' does not exist")]
     NotFound(String),
@@ -24,7 +27,10 @@ pub enum PathError {
     NotAFile(String),
     #[error("'{0}' is a symbolic link; write to the file it points at directly")]
     Symlink(String),
-    #[error("'{0}' already exists; pass overwrite: true to replace it, or choose another path")]
+    #[error(
+        "'{0}' already exists and this deck did not open or write it; pass overwrite: true to \
+         replace it, or choose another path"
+    )]
     AlreadyExists(String),
     #[error("'{path}' must end in {expected}")]
     WrongExtension { path: String, expected: String },
@@ -115,6 +121,20 @@ impl<'a> PathPolicy<'a> {
         extensions: &[&str],
         overwrite: bool,
     ) -> Result<PathBuf, PathError> {
+        self.resolve_write_owned(raw, extensions, overwrite, &|_| false)
+            .map(|(target, _)| target)
+    }
+
+    /// Like [`PathPolicy::resolve_write`], where an existing file for which `owned` is true —
+    /// the file a deck was opened from, or one its handle wrote — may be replaced without
+    /// `overwrite`. Returns the target and whether it replaces an existing file.
+    pub fn resolve_write_owned(
+        &self,
+        raw: &str,
+        extensions: &[&str],
+        overwrite: bool,
+        owned: &dyn Fn(&Path) -> bool,
+    ) -> Result<(PathBuf, bool), PathError> {
         let path = self.absolute(raw)?;
         let extension_ok = path
             .extension()
@@ -145,9 +165,11 @@ impl<'a> PathPolicy<'a> {
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => Err(PathError::Symlink(raw.to_string())),
             Ok(meta) if !meta.is_file() => Err(PathError::NotAFile(raw.to_string())),
-            Ok(_) if !overwrite => Err(PathError::AlreadyExists(raw.to_string())),
-            Ok(_) => Ok(target),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
+            Ok(_) if !overwrite && !owned(&target) => {
+                Err(PathError::AlreadyExists(raw.to_string()))
+            }
+            Ok(_) => Ok((target, true)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((target, false)),
             Err(source) => Err(PathError::Io {
                 path: raw.to_string(),
                 source,
@@ -324,6 +346,31 @@ mod tests {
             1,
             "no temporary file is left behind"
         );
+    }
+
+    #[test]
+    fn a_file_the_deck_owns_is_replaced_without_overwrite() {
+        let allowed = Scratch::new("owned");
+        std::fs::write(allowed.0.join("mine.pptx"), b"old").unwrap();
+        std::fs::write(allowed.0.join("other.pptx"), b"old").unwrap();
+        let config = ServerConfig::with_allowed_dirs([allowed.0.as_path()]);
+        let policy = PathPolicy::new(&config);
+        let mine = allowed.0.join("mine.pptx");
+        let owned = |p: &Path| p == mine.as_path();
+        assert_eq!(
+            policy
+                .resolve_write_owned("mine.pptx", &["pptx"], false, &owned)
+                .unwrap(),
+            (mine.clone(), true)
+        );
+        assert!(matches!(
+            policy.resolve_write_owned("other.pptx", &["pptx"], false, &owned),
+            Err(PathError::AlreadyExists(_))
+        ));
+        let (_, replaces) = policy
+            .resolve_write_owned("new.pptx", &["pptx"], false, &owned)
+            .unwrap();
+        assert!(!replaces, "a new file replaces nothing");
     }
 
     #[test]
