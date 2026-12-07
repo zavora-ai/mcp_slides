@@ -54,10 +54,13 @@ Create or open a deck to get a handle, edit it with the other tools, then save i
 Handles live in server memory: they last until close_presentation, 30 minutes without use, \
 or 25 newer decks being open, so save before stopping.\n\
 Content is addressed by zero-based index: slide, then shape_idx, then para_idx and run_idx. \
-read_slide and extract_outline show what is there; inspect_slide, check_contrast and \
-lint_design review a slide; render_slide without output_path returns a preview image.\n\
+read_slide lists every shape with its shape_idx, paragraphs and runs; tools that add a shape \
+return its shape_idx. A new deck takes every edit an opened one does. inspect_slide, \
+check_contrast and lint_design review a slide; render_slide without output_path returns a \
+preview image and lists anything the preview does not draw.\n\
 Files are read and written only inside the directories the user allowed; a relative path is \
-taken from the first of them. Saving never replaces an existing file unless overwrite is true.\n\
+taken from the first of them. Saving replaces an existing file only when overwrite is true or \
+the file is the one the deck was opened from or already saved to.\n\
 Resources: slides://deck/{handle}/outline.md, slides://deck/{handle}/outline.json and \
 slides://deck/{handle}/slides/{index}.png expose an open deck; slides://catalog/* list the \
 templates, palettes and font pairings.";
@@ -95,6 +98,27 @@ impl SlidesServer {
             tool_router: Self::tool_router(),
             tasks: TaskManager::new(),
         }
+    }
+
+    /// Resolve a file a tool writes for `handle`: refused when it exists, unless `overwrite` is
+    /// true or the handle opened or already wrote it. Returns the target and whether it replaces
+    /// an existing file.
+    fn resolve_output(
+        &self,
+        store: &crate::store::PresentationStore,
+        handle: &str,
+        raw: &str,
+        extension: &str,
+        overwrite: Option<bool>,
+    ) -> Result<(std::path::PathBuf, bool), CallToolResult> {
+        if !store.contains(handle) {
+            return Err(unknown_handle(handle));
+        }
+        PathPolicy::new(&self.config)
+            .resolve_write_owned(raw, &[extension], overwrite.unwrap_or(false), &|path| {
+                store.owns(handle, path)
+            })
+            .map_err(path_error)
     }
 
     /// Read an image inside an allowed directory, within the image size limit.
@@ -140,8 +164,9 @@ impl SlidesServer {
                 };
                 let data = input.data.clone().unwrap_or_else(|| json!({}));
                 match crate::templates::build(name, &data) {
-                    Some(p) => p,
-                    None => {
+                    Ok(Some(p)) => p,
+                    Err(e) => return engine_error(e),
+                    Ok(None) => {
                         return error(
                             category::INVALID_INPUT,
                             format!("Unknown template '{name}'"),
@@ -161,22 +186,26 @@ impl SlidesServer {
 
     #[tool(
         title = "Open presentation",
-        description = "Open an existing .pptx inside an allowed directory. Returns a handle (see create_presentation for its lifetime). Saving an unedited deck reproduces it byte for byte; edits change only the slides they touch, though adding an image or background to an opened slide rebuilds that slide from its text.",
+        description = "Open an existing .pptx inside an allowed directory. Returns a handle (see create_presentation for its lifetime). Saving an unedited deck reproduces it byte for byte; an edit changes only the parts it touches and keeps everything else on the slide.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     async fn open_presentation(&self, Parameters(input): Parameters<OpenInput>) -> CallToolResult {
-        let bytes = match PathPolicy::new(&self.config)
+        let (path, bytes) = match PathPolicy::new(&self.config)
             .resolve_read(&input.file_path)
-            .and_then(|path| read_bounded(&path, self.config.max_deck_bytes))
-        {
-            Ok(bytes) => bytes,
+            .and_then(|path| {
+                Ok((
+                    path.clone(),
+                    read_bounded(&path, self.config.max_deck_bytes)?,
+                ))
+            }) {
+            Ok(read) => read,
             Err(e) => return path_error(e),
         };
         match Presentation::open_from_bytes_with_limits(&bytes, &self.config.package_limits) {
             Ok(pres) => {
                 let count = pres.slide_count();
-                let handle = self.store.write().await.insert(pres);
+                let handle = self.store.write().await.insert_from(pres, Some(path));
                 success(
                     "Opened presentation",
                     json!({ "handle": handle, "slide_count": count }),
@@ -188,34 +217,42 @@ impl SlidesServer {
 
     #[tool(
         title = "Save presentation",
-        description = "Save a presentation as .pptx inside an allowed directory. Refuses to replace an existing file unless overwrite is true. The file is written whole or not at all.",
+        description = "Save a presentation as .pptx inside an allowed directory. An existing file is replaced only when overwrite is true or it is the file this deck was opened from or already saved to; otherwise the call is refused. The file is written whole or not at all.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn save_presentation(&self, Parameters(input): Parameters<SaveInput>) -> CallToolResult {
-        let target = match PathPolicy::new(&self.config).resolve_write(
+        let mut store = self.store.write().await;
+        let (target, replaced) = match self.resolve_output(
+            &store,
+            &input.handle,
             &input.output_path,
-            &["pptx"],
-            input.overwrite.unwrap_or(false),
+            "pptx",
+            input.overwrite,
         ) {
-            Ok(target) => target,
-            Err(e) => return path_error(e),
+            Ok(resolved) => resolved,
+            Err(refused) => return refused,
         };
-        let bytes = {
-            let mut store = self.store.write().await;
-            let Some(pres) = store.get_mut(&input.handle) else {
-                return unknown_handle(&input.handle);
-            };
-            match pres.save_to_buffer() {
-                Ok(bytes) => bytes,
-                Err(e) => return engine_error(e),
-            }
+        let bytes = match store
+            .get_mut(&input.handle)
+            .map(|pres| pres.save_to_buffer())
+        {
+            None => return unknown_handle(&input.handle),
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => return engine_error(e),
         };
         match write_atomic(&target, &bytes) {
-            Ok(()) => success(
-                format!("Saved to {}", target.display()),
-                json!({ "output_path": target.display().to_string(), "bytes": bytes.len() }),
-            ),
+            Ok(()) => {
+                store.record_write(&input.handle, target.clone());
+                success(
+                    format!("Saved to {}", target.display()),
+                    json!({
+                        "output_path": target.display().to_string(),
+                        "bytes": bytes.len(),
+                        "replaced_existing": replaced,
+                    }),
+                )
+            }
             Err(e) => path_error(e),
         }
     }
@@ -363,7 +400,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Validate slide layout",
-        description = "Validate a slide's intended layout name. Accepted: title, title_content, section_header, two_content, blank. Generated decks currently use one structural layout; use the content and design-pattern tools to arrange slide geometry.",
+        description = "Check a layout name for a slide; it does not change the slide. Accepted: title, title_content, section_header, two_content, blank. A new deck has one structural layout, so arrange a slide with the content and design-pattern tools; add_slide on an opened deck binds the new slide to the deck's own layout of the named type.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -390,8 +427,8 @@ impl SlidesServer {
             )));
         }
         success(
-            "Set slide layout",
-            json!({ "slide": input.slide, "layout": input.layout }),
+            "Layout name is valid; the slide was not changed",
+            json!({ "slide": input.slide, "layout": input.layout, "changed": false }),
         )
     }
 
@@ -458,11 +495,29 @@ impl SlidesServer {
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
+        let color = match input
+            .color
+            .as_deref()
+            .map(|c| hex_colour("color", c))
+            .transpose()
+        {
+            Ok(color) => color,
+            Err(refused) => return refused,
+        };
+        if let Some(size) = input.size_pt {
+            if !(1.0..=4000.0).contains(&size) {
+                return error(
+                    category::INVALID_INPUT,
+                    format!("size_pt {size} is out of range"),
+                    "Use a font size from 1 to 4000 points.",
+                );
+            }
+        }
         let mut slide = match pres.slide_mut(input.slide) {
             Ok(s) => s,
             Err(e) => return engine_error(e),
         };
-        let shape = slide.add_text_box(
+        let mut shape = slide.add_text_box(
             &input.text,
             Emu::inches(input.x_in),
             Emu::inches(input.y_in),
@@ -478,10 +533,13 @@ impl SlidesServer {
         if let Some(sz) = input.size_pt {
             shape.size(sz);
         }
-        if let Some(c) = &input.color {
+        if let Some(c) = &color {
             shape.color(c);
         }
-        success("Added text box", json!({ "slide": input.slide }))
+        success(
+            "Added text box",
+            json!({ "slide": input.slide, "shape_idx": shape.index() }),
+        )
     }
 
     #[tool(
@@ -506,7 +564,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Format placeholder text",
-        description = "Apply character formatting (bold/italic/underline/size_pt) to a placeholder's text (\"title\" or \"body\") on an opened slide, editing it in place.",
+        description = "Apply character formatting (bold/italic/underline/size_pt) to a placeholder's text (\"title\" or \"body\"), editing it in place.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -514,6 +572,15 @@ impl SlidesServer {
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
+        };
+        let color = match input
+            .color
+            .as_deref()
+            .map(|c| hex_colour("color", c))
+            .transpose()
+        {
+            Ok(color) => color,
+            Err(refused) => return refused,
         };
         let mut slide = match pres.slide_mut(input.slide) {
             Ok(s) => s,
@@ -526,7 +593,7 @@ impl SlidesServer {
                 italic: input.italic,
                 underline: input.underline,
                 size_pt: input.size_pt,
-                color: input.color.map(|c| c.trim_start_matches('#').to_string()),
+                color,
                 font: input.font,
                 strikethrough: None,
                 baseline: None,
@@ -545,7 +612,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Apply theme",
-        description = "Apply a theme to the deck: accent color (overrides accent1) and heading/body fonts.",
+        description = "Apply a theme to the deck: accent color (hex, replaces accent1) and heading/body fonts. On an opened deck only those values change in the deck's own theme.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -560,8 +627,10 @@ impl SlidesServer {
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
-        pres.apply_theme(&theme);
-        success("Applied theme", json!({}))
+        match pres.apply_theme(&theme) {
+            Ok(()) => success("Applied theme", json!({})),
+            Err(e) => engine_error(e),
+        }
     }
 
     #[tool(
@@ -607,6 +676,10 @@ impl SlidesServer {
                 Err(e) => engine_error(e),
             },
             (None, Some(color)) => {
+                let color = match hex_colour("color", color) {
+                    Ok(color) => color,
+                    Err(refused) => return refused,
+                };
                 s.set_background(Fill::Solid(color.clone()));
                 success(
                     "Set background",
@@ -649,7 +722,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Read slide",
-        description = "Read a slide: its shapes (kind + text) and speaker notes.",
+        description = "Read a slide: every shape in z-order with its shape_idx (the index the editing tools take), kind (title, ctrTitle, subTitle, body, ftr, textbox, shape, picture, table, chart, connector, group), name, text, paragraphs with their level and runs (in the order para_idx and run_idx count them), position and size in inches, table size and alt text; and the speaker notes.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -660,10 +733,41 @@ impl SlidesServer {
         };
         match pres.slide(input.slide) {
             Ok(s) => {
+                let inches = |emu: i64| (emu as f64 / 914_400.0 * 1000.0).round() / 1000.0;
                 let shapes: Vec<_> = s
                     .shapes()
                     .into_iter()
-                    .map(|si| json!({ "kind": si.kind, "text": si.text }))
+                    .map(|si| {
+                        let mut shape = json!({
+                            "shape_idx": si.index,
+                            "kind": si.kind,
+                            "name": si.name,
+                            "text": si.text,
+                        });
+                        if !si.paragraphs.is_empty() {
+                            shape["paragraphs"] = json!(si
+                                .paragraphs
+                                .iter()
+                                .map(
+                                    |p| json!({ "text": p.text, "level": p.level, "runs": p.runs })
+                                )
+                                .collect::<Vec<_>>());
+                        }
+                        if let Some((x, y, w, h)) = si.bounds {
+                            shape["x_in"] = json!(inches(x));
+                            shape["y_in"] = json!(inches(y));
+                            shape["w_in"] = json!(inches(w));
+                            shape["h_in"] = json!(inches(h));
+                        }
+                        if let Some((rows, cols)) = si.table {
+                            shape["rows"] = json!(rows);
+                            shape["cols"] = json!(cols);
+                        }
+                        if let Some(alt) = si.alt_text {
+                            shape["alt_text"] = json!(alt);
+                        }
+                        shape
+                    })
                     .collect();
                 success(
                     "Read slide",
@@ -713,7 +817,10 @@ impl SlidesServer {
             )
         });
         match res {
-            Ok(()) => success("Added image", json!({ "slide": input.slide })),
+            Ok(index) => success(
+                "Added image",
+                json!({ "slide": input.slide, "shape_idx": index }),
+            ),
             Err(e) => engine_error(e),
         }
     }
@@ -736,29 +843,50 @@ impl SlidesServer {
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
+        let fill = match input
+            .fill
+            .as_deref()
+            .map(|c| hex_colour("fill", c))
+            .transpose()
+        {
+            Ok(fill) => fill,
+            Err(refused) => return refused,
+        };
+        let outline = match input
+            .outline
+            .as_deref()
+            .map(|c| hex_colour("outline", c))
+            .transpose()
+        {
+            Ok(outline) => outline,
+            Err(refused) => return refused,
+        };
         let mut slide = match pres.slide_mut(input.slide) {
             Ok(s) => s,
             Err(e) => return engine_error(e),
         };
-        let shape = slide.add_shape(
+        let mut shape = slide.add_shape(
             preset,
             Emu::inches(input.x_in),
             Emu::inches(input.y_in),
             Emu::inches(input.w_in),
             Emu::inches(input.h_in),
         );
-        if let Some(f) = &input.fill {
+        if let Some(f) = &fill {
             shape.set_fill(f);
         }
-        if let Some(o) = &input.outline {
+        if let Some(o) = &outline {
             shape.set_outline(o, input.outline_pt.unwrap_or(1.0));
         }
-        success("Added shape", json!({ "slide": input.slide }))
+        success(
+            "Added shape",
+            json!({ "slide": input.slide, "shape_idx": shape.index() }),
+        )
     }
 
     #[tool(
         title = "Add table",
-        description = "Add a table to a slide. Returns the table index for set_table_cell.",
+        description = "Add a table to a slide. Returns its table index (for set_table_cell) and its shape_idx (for the table_*, merge_cells, split_cell, set_cell_text and set_cell_style tools).",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -771,6 +899,13 @@ impl SlidesServer {
             Ok(s) => s,
             Err(e) => return engine_error(e),
         };
+        if input.rows == 0 || input.cols == 0 || input.rows > 1000 || input.cols > 100 {
+            return error(
+                category::INVALID_INPUT,
+                format!("a {}x{} table is out of range", input.rows, input.cols),
+                "Use 1 to 1000 rows and 1 to 100 columns.",
+            );
+        }
         let id = slide.add_table(
             input.rows,
             input.cols,
@@ -779,9 +914,10 @@ impl SlidesServer {
             Emu::inches(input.w_in),
             Emu::inches(input.h_in),
         );
+        let shape_idx = slide.table_shape_index(id).ok();
         success(
             "Added table",
-            json!({ "slide": input.slide, "table": id.0 }),
+            json!({ "slide": input.slide, "table": id.0, "shape_idx": shape_idx }),
         )
     }
 
@@ -818,7 +954,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Render slide",
-        description = "Render a slide as 'png' (default) or 'svg'. With output_path, writes the image inside an allowed directory (overwrite: true to replace a file); without it, returns the image inline.",
+        description = "Render a slide as 'png' (default) or 'svg'. With output_path, writes the image inside an allowed directory (overwrite: true to replace a file this handle did not write); without it, returns the image inline. Previews draw text, shapes, pictures, tables and bar, column, line, area, pie, doughnut and scatter charts from their cached values; groups, SmartArt, embedded objects and radar or bubble charts are not drawn, and the result lists any such shape under not_drawn.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -837,37 +973,42 @@ impl SlidesServer {
                 );
             }
         };
-        let target = match input.output_path.as_deref().map(|path| {
-            PathPolicy::new(&self.config).resolve_write(
-                path,
-                &[ext],
-                input.overwrite.unwrap_or(false),
-            )
-        }) {
+        let mut store = self.store.write().await;
+        let target = match input
+            .output_path
+            .as_deref()
+            .map(|path| self.resolve_output(&store, &input.handle, path, ext, input.overwrite))
+        {
             None => None,
-            Some(Ok(target)) => Some(target),
-            Some(Err(e)) => return path_error(e),
+            Some(Ok((target, _))) => Some(target),
+            Some(Err(refused)) => return refused,
         };
-        let bytes = {
-            let mut store = self.store.write().await;
-            let Some(pres) = store.get_mut(&input.handle) else {
-                return unknown_handle(&input.handle);
-            };
-            match pres.render_slide(input.slide, fmt) {
-                Ok(bytes) => bytes,
-                Err(e) => return engine_error(e),
-            }
+        let Some(pres) = store.get_mut(&input.handle) else {
+            return unknown_handle(&input.handle);
+        };
+        let (bytes, not_drawn) = match pres.render_slide(input.slide, fmt) {
+            Ok(bytes) => (
+                bytes,
+                pres.slide(input.slide)
+                    .map(|slide| slide.not_drawn())
+                    .unwrap_or_default(),
+            ),
+            Err(e) => return engine_error(e),
         };
         match target {
             Some(target) => match write_atomic(&target, &bytes) {
-                Ok(()) => success(
-                    "Rendered slide",
-                    json!({
-                        "slide": input.slide,
-                        "format": ext,
-                        "output_path": target.display().to_string(),
-                    }),
-                ),
+                Ok(()) => {
+                    store.record_write(&input.handle, target.clone());
+                    success(
+                        "Rendered slide",
+                        json!({
+                            "slide": input.slide,
+                            "format": ext,
+                            "output_path": target.display().to_string(),
+                            "not_drawn": not_drawn,
+                        }),
+                    )
+                }
                 Err(e) => path_error(e),
             },
             None => {
@@ -879,6 +1020,7 @@ impl SlidesServer {
                         "format": ext,
                         "mime_type": mime,
                         "bytes": bytes.len(),
+                        "not_drawn": not_drawn,
                     }),
                 );
                 result.content.push(ContentBlock::image(
@@ -892,34 +1034,48 @@ impl SlidesServer {
 
     #[tool(
         title = "Export PDF",
-        description = "Export the whole deck as a PDF (one page per slide) inside an allowed directory. Refuses to replace an existing file unless overwrite is true.",
+        description = "Export the whole deck as a PDF (one page per slide) inside an allowed directory. An existing file is replaced only when overwrite is true or this handle wrote it. Previews draw text, shapes, pictures, tables and bar, column, line, area, pie, doughnut and scatter charts from their cached values; groups, SmartArt, embedded objects and radar or bubble charts are not drawn, and the result lists any such shape under not_drawn.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn save_pdf(&self, Parameters(input): Parameters<SavePdfInput>) -> CallToolResult {
-        let target = match PathPolicy::new(&self.config).resolve_write(
+        let mut store = self.store.write().await;
+        let (target, replaced) = match self.resolve_output(
+            &store,
+            &input.handle,
             &input.output_path,
-            &["pdf"],
-            input.overwrite.unwrap_or(false),
+            "pdf",
+            input.overwrite,
         ) {
-            Ok(target) => target,
-            Err(e) => return path_error(e),
+            Ok(resolved) => resolved,
+            Err(refused) => return refused,
         };
-        let bytes = {
-            let mut store = self.store.write().await;
-            let Some(pres) = store.get_mut(&input.handle) else {
-                return unknown_handle(&input.handle);
-            };
-            match pres.to_pdf_bytes() {
-                Ok(bytes) => bytes,
-                Err(e) => return engine_error(e),
-            }
+        let Some(pres) = store.get_mut(&input.handle) else {
+            return unknown_handle(&input.handle);
         };
+        let bytes = match pres.to_pdf_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) => return engine_error(e),
+        };
+        let not_drawn: Vec<Value> = (0..pres.slide_count())
+            .filter_map(|i| {
+                let gaps = pres.slide(i).ok()?.not_drawn();
+                (!gaps.is_empty()).then(|| json!({ "slide": i, "shapes": gaps }))
+            })
+            .collect();
         match write_atomic(&target, &bytes) {
-            Ok(()) => success(
-                "Saved PDF",
-                json!({ "output_path": target.display().to_string(), "bytes": bytes.len() }),
-            ),
+            Ok(()) => {
+                store.record_write(&input.handle, target.clone());
+                success(
+                    "Saved PDF",
+                    json!({
+                        "output_path": target.display().to_string(),
+                        "bytes": bytes.len(),
+                        "replaced_existing": replaced,
+                        "not_drawn": not_drawn,
+                    }),
+                )
+            }
             Err(e) => path_error(e),
         }
     }
@@ -928,7 +1084,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add paragraph",
-        description = "Add a paragraph to a shape's text frame. If `position` is omitted, appends to the end; otherwise inserts at the given 0-based index. Requires an opened deck (not a newly-created one).",
+        description = "Add a paragraph to a shape's text frame. If `position` is omitted, appends to the end; otherwise inserts at the given 0-based index.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -960,7 +1116,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Delete paragraph",
-        description = "Delete a paragraph by index from a shape's text frame. Requires an opened deck.",
+        description = "Delete a paragraph by index from a shape's text frame.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -987,7 +1143,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Move paragraph",
-        description = "Move (reorder) a paragraph within a shape's text frame. Moves the paragraph at index `from` to index `to`. Requires an opened deck.",
+        description = "Move (reorder) a paragraph within a shape's text frame. Moves the paragraph at index `from` to index `to`.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1014,7 +1170,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Format paragraph",
-        description = "Set paragraph formatting properties: alignment, level, spacing, line-spacing, bullet. All properties are optional; only specified ones are changed. Requires an opened deck.",
+        description = "Set paragraph formatting properties: alignment, level, spacing, line-spacing, bullet. All properties are optional; only specified ones are changed.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1062,7 +1218,10 @@ impl SlidesServer {
             }
         }
         if let Some(bullet_str) = &input.bullet {
-            let bullet = parse_bullet_kind(bullet_str);
+            let bullet = match parse_bullet_kind(bullet_str) {
+                Ok(bullet) => bullet,
+                Err(refused) => return refused,
+            };
             if let Err(e) = slide.set_paragraph_bullet(input.shape_idx, input.para_idx, &bullet) {
                 return engine_error(e);
             }
@@ -1078,7 +1237,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set text autofit",
-        description = "Set the text-frame autofit behavior on a shape. Modes: \"none\" (text can overflow), \"shrink\" (shrink text on overflow), \"resize\" (resize shape to fit text). Optional font_scale_pct for shrink mode. Requires an opened deck.",
+        description = "Set the text-frame autofit behavior on a shape. Modes: \"none\" (text can overflow), \"shrink\" (shrink text on overflow), \"resize\" (resize shape to fit text). Optional font_scale_pct for shrink mode.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1119,7 +1278,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set shape geometry",
-        description = "Set the position (left/top), size (width/height) in inches, and optional rotation (degrees, clockwise) of a shape. Requires an opened deck.",
+        description = "Set the position (left/top), size (width/height) in inches, and optional rotation (degrees, clockwise) of a shape.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1152,7 +1311,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Delete shape",
-        description = "Delete a shape by index from a slide. Requires an opened deck.",
+        description = "Delete a shape by index from a slide.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1179,7 +1338,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Reorder shape",
-        description = "Move a shape to a different z-order position within the slide. Moves the shape at index `from` to index `to`. Requires an opened deck.",
+        description = "Move a shape to a different z-order position within the slide. Moves the shape at index `from` to index `to`.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1208,7 +1367,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set shape fill",
-        description = "Set the fill of a shape. fill_type: \"solid\" (requires color), \"gradient\" (requires gradient_stops + optional gradient_angle_deg), \"pattern\" (requires pattern_preset + pattern_fg + pattern_bg), or \"none\". Color accepts RGB hex (\"#FF0000\") or theme name (\"accent1\"). Requires an opened deck.",
+        description = "Set the fill of a shape. fill_type: \"solid\" (requires color), \"gradient\" (requires gradient_stops + optional gradient_angle_deg), \"pattern\" (requires pattern_preset + pattern_fg + pattern_bg), or \"none\". Color accepts RGB hex (\"#FF0000\") or theme name (\"accent1\").",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1225,8 +1384,10 @@ impl SlidesServer {
                         "Provide a color hex or theme name.",
                     );
                 };
-                let cs = parse_color_spec(c);
-                zavora_slide_oxml::FillSpec::Solid { color: cs }
+                match parse_color_spec(c) {
+                    Ok(color) => zavora_slide_oxml::FillSpec::Solid { color },
+                    Err(refused) => return refused,
+                }
             }
             "gradient" => {
                 let Some(stops) = &input.gradient_stops else {
@@ -1243,10 +1404,20 @@ impl SlidesServer {
                         "Provide 2+ gradient stops.",
                     );
                 }
-                let parsed: Vec<(f64, zavora_slide_oxml::ColorSpec)> = stops
-                    .iter()
-                    .map(|s| (s.position, parse_color_spec(&s.color)))
-                    .collect();
+                let mut parsed: Vec<(f64, zavora_slide_oxml::ColorSpec)> = Vec::new();
+                for stop in stops {
+                    if !(0.0..=1.0).contains(&stop.position) {
+                        return error(
+                            category::INVALID_INPUT,
+                            format!("gradient stop position {} is out of range", stop.position),
+                            "Give each stop a position from 0.0 to 1.0.",
+                        );
+                    }
+                    match parse_color_spec(&stop.color) {
+                        Ok(color) => parsed.push((stop.position, color)),
+                        Err(refused) => return refused,
+                    }
+                }
                 zavora_slide_oxml::FillSpec::Gradient {
                     stops: parsed,
                     angle_deg: input.gradient_angle_deg.unwrap_or(0.0),
@@ -1274,10 +1445,16 @@ impl SlidesServer {
                         "Provide background color.",
                     );
                 };
-                zavora_slide_oxml::FillSpec::Pattern {
-                    preset: preset.clone(),
-                    fg: parse_color_spec(fg),
-                    bg: parse_color_spec(bg),
+                if let Err(refused) = one_of("pattern_preset", preset, PATTERNS) {
+                    return refused;
+                }
+                match (parse_color_spec(fg), parse_color_spec(bg)) {
+                    (Ok(fg), Ok(bg)) => zavora_slide_oxml::FillSpec::Pattern {
+                        preset: preset.clone(),
+                        fg,
+                        bg,
+                    },
+                    (Err(refused), _) | (_, Err(refused)) => return refused,
                 }
             }
             "none" => zavora_slide_oxml::FillSpec::None,
@@ -1308,7 +1485,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set shape outline",
-        description = "Set the outline (line) of a shape. line_type: \"styled\" (requires color + width_pt, optional dash) or \"none\". Color accepts RGB hex or theme name. Requires an opened deck.",
+        description = "Set the outline (line) of a shape. line_type: \"styled\" (requires color + width_pt, optional dash) or \"none\". Color accepts RGB hex or theme name.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1334,9 +1511,18 @@ impl SlidesServer {
                 };
                 let width_emu = (w * 12700.0) as i64; // 1 pt = 12700 EMU
                 zavora_slide_oxml::LineSpec::Styled {
-                    color: parse_color_spec(c),
+                    color: match parse_color_spec(c) {
+                        Ok(color) => color,
+                        Err(refused) => return refused,
+                    },
                     width_emu,
-                    dash: input.dash.clone(),
+                    dash: match input.dash.as_deref() {
+                        Some(dash) => match one_of("dash", dash, DASHES) {
+                            Ok(()) => Some(dash.to_string()),
+                            Err(refused) => return refused,
+                        },
+                        None => None,
+                    },
                 }
             }
             "none" => zavora_slide_oxml::LineSpec::None,
@@ -1369,7 +1555,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Inspect slide layout",
-        description = "Inspect a slide's layout: returns element bounding boxes, kinds, z-order, and findings (off-canvas, overlaps, margin violations, frame overflow, zero-area). Deterministic. Requires an opened deck.",
+        description = "Inspect a slide's layout: returns the drawn elements' bounding boxes, kinds and z-order, each with the shape_idx it was drawn from (a table is drawn as its cells, a chart as its parts), and findings (off-canvas, overlaps, margin violations, frame overflow, zero-area). Deterministic.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -1390,6 +1576,7 @@ impl SlidesServer {
         let elements: Vec<Value> = report.elements.iter().map(|el| {
             json!({
                 "index": el.index,
+                "shape_idx": el.shape,
                 "kind": format!("{:?}", el.kind),
                 "bbox_emu": { "x": el.bbox_emu.x, "y": el.bbox_emu.y, "w": el.bbox_emu.w, "h": el.bbox_emu.h },
                 "bbox_fraction": { "x": el.bbox_fraction.0, "y": el.bbox_fraction.1, "w": el.bbox_fraction.2, "h": el.bbox_fraction.3 },
@@ -1420,7 +1607,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Check contrast",
-        description = "Check WCAG contrast and minimum font size on a slide. Returns per-run contrast findings and undersized-text flags. Deterministic. Requires an opened deck.",
+        description = "Check WCAG contrast and minimum font size on a slide. Returns per-run contrast findings and undersized-text flags. Deterministic.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = true, open_world_hint = false)
     )]
@@ -1522,7 +1709,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add table row",
-        description = "Add a row to a table. Appends at the bottom. Requires an opened deck.",
+        description = "Add a row to a table. Appends at the bottom.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1550,7 +1737,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Remove table row",
-        description = "Remove a row from a table by index. Requires an opened deck.",
+        description = "Remove a row from a table by index.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1577,7 +1764,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add table column",
-        description = "Add a column to a table. Appends at the right. Requires an opened deck.",
+        description = "Add a column to a table. Appends at the right.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1605,7 +1792,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Remove table column",
-        description = "Remove a column from a table by index. Requires an opened deck.",
+        description = "Remove a column from a table by index.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1632,7 +1819,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Merge table cells",
-        description = "Merge a rectangular region of table cells. Requires an opened deck.",
+        description = "Merge a rectangular region of table cells.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1662,7 +1849,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Split table cell",
-        description = "Split a previously merged table cell back to individual cells. Requires an opened deck.",
+        description = "Split a previously merged table cell back to individual cells.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1725,7 +1912,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set cell text",
-        description = "Set the text content of a table cell. Requires an opened deck.",
+        description = "Set the text content of a table cell.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1752,7 +1939,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set cell style",
-        description = "Set the style (fill color) of a table cell. Requires an opened deck.",
+        description = "Set the style (fill color) of a table cell.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1769,8 +1956,11 @@ impl SlidesServer {
             Err(e) => return engine_error(e),
         };
         if let Some(fill) = &input.fill {
-            let hex = fill.trim_start_matches('#');
-            match slide.table_set_cell_fill(input.shape_idx, input.row, input.col, hex) {
+            let hex = match hex_colour("fill", fill) {
+                Ok(hex) => hex,
+                Err(refused) => return refused,
+            };
+            match slide.table_set_cell_fill(input.shape_idx, input.row, input.col, &hex) {
                 Ok(()) => {}
                 Err(e) => return engine_error(e),
             }
@@ -1785,7 +1975,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Crop image",
-        description = "Set crop on a picture shape. Values are percentage of image to crop from each side (0–100). Requires an opened deck.",
+        description = "Set crop on a picture shape. Values are percentage of image to crop from each side (0–100).",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1817,7 +2007,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Rotate image",
-        description = "Set rotation on a picture shape, in degrees clockwise. Requires an opened deck.",
+        description = "Set rotation on a picture shape, in degrees clockwise. Other shapes are refused; rotate them with set_shape_geometry.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1885,7 +2075,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Apply layout pattern",
-        description = "Apply a layout pattern to a slide (two_column, icon_rows, stat, quote, divider, image_caption). Populates shapes from parameters. Requires an opened deck.",
+        description = "Apply a layout pattern to a slide (two_column, icon_rows, stat, quote, divider, image_caption). Populates shapes from parameters.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -1993,7 +2183,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set run hyperlink",
-        description = "Link a text run to an http, https or mailto URL. Requires an opened deck.",
+        description = "Link a text run to an http, https or mailto URL.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -2023,7 +2213,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set shape click action",
-        description = "Set a click action on a shape: action_type \"url\" opens target (an http, https or mailto URL); \"jump\" goes to the slide whose zero-based index is target. Requires an opened deck.",
+        description = "Set a click action on a shape: action_type \"url\" opens target (an http, https or mailto URL); \"jump\" goes to the slide whose zero-based index is target.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -2131,7 +2321,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set slide footer",
-        description = "Set or hide footer on a slide. Requires an opened deck.",
+        description = "Set a slide's footer text, or show or hide its footer. A slide without a footer placeholder gets one, placed where its layout puts footers.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -2161,7 +2351,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add preset autoshape",
-        description = "Add an autoshape by OOXML preset name (e.g. star5, heart, cloud, hexagon). Position/size in inches. Requires an opened deck.",
+        description = "Add an autoshape by OOXML preset name (e.g. star5, heart, cloud, hexagon, rightArrow, flowChartDecision). It is filled with the theme's accent color, as PowerPoint draws a new shape; restyle it with set_shape_fill and set_shape_line, and give it text with add_paragraph. Position/size in inches. Returns its shape_idx.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -2182,9 +2372,9 @@ impl SlidesServer {
         let cx = Emu::inches(input.w_in).0;
         let cy = Emu::inches(input.h_in).0;
         match slide.add_autoshape_preset(&input.preset, x, y, cx, cy) {
-            Ok(()) => success(
+            Ok(index) => success(
                 "Added autoshape",
-                json!({"slide": input.slide, "preset": input.preset}),
+                json!({"slide": input.slide, "preset": input.preset, "shape_idx": index}),
             ),
             Err(e) => engine_error(e),
         }
@@ -2192,7 +2382,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add connector",
-        description = "Add a connector shape (straight, elbow, curved). Position/size in inches. Requires an opened deck.",
+        description = "Add a connector shape (straight, elbow, curved). Position/size in inches.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -2225,9 +2415,9 @@ impl SlidesServer {
         let cx = Emu::inches(input.w_in).0;
         let cy = Emu::inches(input.h_in).0;
         match slide.add_connector(conn_type, x, y, cx, cy) {
-            Ok(()) => success(
+            Ok(index) => success(
                 "Added connector",
-                json!({"slide": input.slide, "type": input.connector_type}),
+                json!({"slide": input.slide, "type": input.connector_type, "shape_idx": index}),
             ),
             Err(e) => engine_error(e),
         }
@@ -2235,7 +2425,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add freeform shape",
-        description = "Add a freeform shape from a series of points. Position/size in inches. Requires an opened deck.",
+        description = "Add a freeform shape from a series of points. Position/size in inches.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -2268,7 +2458,10 @@ impl SlidesServer {
         let cx = Emu::inches(input.w_in).0;
         let cy = Emu::inches(input.h_in).0;
         match slide.add_freeform(&path, x, y, cx, cy) {
-            Ok(()) => success("Added freeform", json!({"slide": input.slide})),
+            Ok(index) => success(
+                "Added freeform",
+                json!({"slide": input.slide, "shape_idx": index}),
+            ),
             Err(e) => engine_error(e),
         }
     }
@@ -2277,7 +2470,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add chart",
-        description = "Add a chart to a slide. Types: bar, column, line, pie, area, scatter. Position/size in inches.",
+        description = "Add a chart to a slide. Types: bar, column, line, pie, area, scatter. Every series needs one value per category. Position/size in inches. Returns the chart's shape_idx.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -2328,9 +2521,9 @@ impl SlidesServer {
             Emu::inches(input.h_in),
             chart_idx,
         ) {
-            Ok(()) => success(
+            Ok(index) => success(
                 "Added chart",
-                json!({"slide": input.slide, "chart_type": input.chart_type}),
+                json!({"slide": input.slide, "chart_type": input.chart_type, "shape_idx": index}),
             ),
             Err(e) => engine_error(e),
         }
@@ -2338,7 +2531,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Set chart data",
-        description = "Update the data (categories + series) of an existing chart. Requires an opened deck.",
+        description = "Replace the categories and series of a chart, addressed by its shape_idx (see read_slide). Works on a chart added in this session and on one opened from a file; the chart's own styling is kept. Every series needs one value per category.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -2359,7 +2552,7 @@ impl SlidesServer {
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
         };
-        match pres.update_chart_data(input.slide, input.shape_idx, &update) {
+        match pres.set_chart_data(input.slide, input.shape_idx, &update) {
             Ok(()) => success(
                 "Updated chart data",
                 json!({"slide": input.slide, "shape_idx": input.shape_idx}),
@@ -2372,11 +2565,21 @@ impl SlidesServer {
 
     #[tool(
         title = "Add text run",
-        description = "Add a run (text span) to a paragraph in a shape's text frame. Appends to the end of the paragraph. Optional formatting: bold, italic, size_pt, font, color. Requires an opened deck.",
+        description = "Add a run (text span) to a paragraph in a shape's text frame. Appends to the end of the paragraph. Optional formatting: bold, italic, size_pt, font, color.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
     async fn add_run(&self, Parameters(input): Parameters<AddRunInput>) -> CallToolResult {
+        // Checked before the run is added, so a bad colour leaves the paragraph unchanged.
+        let color = match input
+            .color
+            .as_deref()
+            .map(|c| hex_colour("color", c))
+            .transpose()
+        {
+            Ok(color) => color,
+            Err(refused) => return refused,
+        };
         let mut store = self.store.write().await;
         let Some(pres) = store.get_mut(&input.handle) else {
             return unknown_handle(&input.handle);
@@ -2404,10 +2607,7 @@ impl SlidesServer {
                     italic: input.italic,
                     size_pt: input.size_pt,
                     font: input.font.clone(),
-                    color: input
-                        .color
-                        .as_ref()
-                        .map(|c| c.trim_start_matches('#').to_string()),
+                    color: color.clone(),
                     underline: None,
                     strikethrough: None,
                     baseline: None,
@@ -2434,7 +2634,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Edit text run",
-        description = "Edit (replace) the text content of an existing run in a paragraph. The run's formatting is preserved. Requires an opened deck.",
+        description = "Edit (replace) the text content of an existing run in a paragraph. The run's formatting is preserved.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -2458,7 +2658,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Delete text run",
-        description = "Delete a run (or line break) by index from a paragraph. Requires an opened deck.",
+        description = "Delete a run (or line break) by index from a paragraph.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
     )]
@@ -2482,7 +2682,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Add line break",
-        description = "Insert a line break (<a:br/>) into a paragraph. If `position` is omitted, appends to the end; otherwise inserts at the given run index. Requires an opened deck.",
+        description = "Insert a line break (<a:br/>) into a paragraph. If `position` is omitted, appends to the end; otherwise inserts at the given run index.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false)
     )]
@@ -2511,7 +2711,7 @@ impl SlidesServer {
 
     #[tool(
         title = "Format text run",
-        description = "Set run formatting (character properties) on an existing run. Supports bold, italic, underline_style, size_pt, font, color (RGB hex), theme_color, strikethrough, baseline (superscript/subscript), and lang. All fields are optional; only specified ones are changed. Requires an opened deck.",
+        description = "Set run formatting (character properties) on an existing run. Supports bold, italic, underline_style, size_pt, font, color (RGB hex), theme_color, strikethrough, baseline (superscript/subscript), and lang. All fields are optional; only specified ones are changed.",
         output_schema = envelope_schema(),
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -2541,8 +2741,49 @@ impl SlidesServer {
             },
             None => None,
         };
+        let color = match input
+            .color
+            .as_deref()
+            .map(|c| hex_colour("color", c))
+            .transpose()
+        {
+            Ok(color) => color,
+            Err(refused) => return refused,
+        };
+        if let Some(style) = input.underline_style.as_deref() {
+            if let Err(refused) = one_of("underline_style", style, UNDERLINES) {
+                return refused;
+            }
+        }
+        // "none" is the documented name; the file format calls it noStrike.
+        let strikethrough = match input.strikethrough.as_deref() {
+            Some("none") => Some("noStrike".to_string()),
+            Some(strike) => match one_of(
+                "strikethrough",
+                strike,
+                &["noStrike", "sngStrike", "dblStrike"],
+            ) {
+                Ok(()) => Some(strike.to_string()),
+                Err(refused) => return refused,
+            },
+            None => None,
+        };
+        if let Some(lang) = input.lang.as_deref() {
+            if let Err(refused) = check_lang(lang) {
+                return refused;
+            }
+        }
         // Convert baseline from percentage to thousandths of a percent (e.g. 30 → 30000).
-        let baseline = input.baseline.map(|pct| pct * 1000);
+        let baseline = match input.baseline {
+            Some(pct) if !(-100..=100).contains(&pct) => {
+                return error(
+                    category::INVALID_INPUT,
+                    format!("baseline {pct}% is out of range"),
+                    "Use a percentage from -100 (subscript) to 100 (superscript).",
+                );
+            }
+            other => other.map(|pct| pct * 1000),
+        };
         let fmt = zavora_slide::RunFormat {
             bold: input.bold,
             italic: input.italic,
@@ -2550,9 +2791,9 @@ impl SlidesServer {
             underline_style: input.underline_style,
             size_pt: input.size_pt,
             font: input.font,
-            color: input.color.map(|c| c.trim_start_matches('#').to_string()),
+            color,
             theme_color,
-            strikethrough: input.strikethrough,
+            strikethrough,
             baseline,
             lang: input.lang,
         };
@@ -2566,39 +2807,215 @@ impl SlidesServer {
     }
 }
 
+/// The `buAutoNum@type` values ECMA-376 defines.
+const AUTONUM_TYPES: &[&str] = &[
+    "alphaLcParenBoth",
+    "alphaUcParenBoth",
+    "alphaLcParenR",
+    "alphaUcParenR",
+    "alphaLcPeriod",
+    "alphaUcPeriod",
+    "arabicParenBoth",
+    "arabicParenR",
+    "arabicPeriod",
+    "arabicPlain",
+    "romanLcParenBoth",
+    "romanUcParenBoth",
+    "romanLcParenR",
+    "romanUcParenR",
+    "romanLcPeriod",
+    "romanUcPeriod",
+    "circleNumDbPlain",
+    "circleNumWdBlackPlain",
+    "circleNumWdWhitePlain",
+];
+
 /// Parse a bullet string into a `BulletKind`:
 /// - "none" → `BulletKind::None`
-/// - "autonum:<type>" → `BulletKind::AutoNum(type)`
-/// - anything else → `BulletKind::Char(string)` (e.g. "•", "–")
-fn parse_bullet_kind(s: &str) -> BulletKind {
-    match s {
-        "none" => BulletKind::None,
-        _ if s.starts_with("autonum:") => BulletKind::AutoNum(
-            s.strip_prefix("autonum:")
-                .unwrap_or("arabicPeriod")
-                .to_string(),
-        ),
-        _ => BulletKind::Char(s.to_string()),
+/// - "autonum:<type>" → `BulletKind::AutoNum(type)`, `type` one of [`AUTONUM_TYPES`]
+/// - one character (e.g. "•", "–") → `BulletKind::Char`
+fn parse_bullet_kind(s: &str) -> Result<BulletKind, CallToolResult> {
+    if s == "none" {
+        return Ok(BulletKind::None);
+    }
+    if let Some(kind) = s.strip_prefix("autonum:") {
+        let kind = if kind.is_empty() {
+            "arabicPeriod"
+        } else {
+            kind
+        };
+        return if AUTONUM_TYPES.contains(&kind) {
+            Ok(BulletKind::AutoNum(kind.to_string()))
+        } else {
+            Err(error(
+                category::INVALID_INPUT,
+                format!("unknown numbering type '{kind}'"),
+                "Use autonum:arabicPeriod, autonum:alphaLcParenR, autonum:romanUcPeriod or \
+                 another OOXML numbering type.",
+            ))
+        };
+    }
+    if s.chars().count() == 1 {
+        Ok(BulletKind::Char(s.to_string()))
+    } else {
+        Err(error(
+            category::INVALID_INPUT,
+            format!("bullet '{s}' is not one character, \"none\" or \"autonum:<type>\""),
+            "Use a single character such as \"•\", \"none\", or \"autonum:arabicPeriod\".",
+        ))
     }
 }
 
-/// Parse a color string into a `ColorSpec`:
-/// - Starts with '#' or is 6 hex digits → `ColorSpec::Rgb` (stripped of '#')
-/// - Otherwise treated as a theme color name → `ColorSpec::Theme`
-fn parse_color_spec(s: &str) -> zavora_slide_oxml::ColorSpec {
-    let trimmed = s.trim_start_matches('#');
-    // If it looks like a hex color (6 hex chars), treat as RGB.
-    if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        zavora_slide_oxml::ColorSpec::Rgb(trimmed.to_string())
+/// A six-digit hex colour (`#` optional), upper-cased; anything else is refused by name.
+fn hex_colour(field: &str, value: &str) -> Result<String, CallToolResult> {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(hex.to_ascii_uppercase())
     } else {
-        // Treat as a theme color reference.
-        match SchemeColor::from_val(s) {
-            Some(sc) => zavora_slide_oxml::ColorSpec::Theme(sc),
-            None => {
-                // Fallback: treat as RGB anyway (engine will handle the error).
-                zavora_slide_oxml::ColorSpec::Rgb(trimmed.to_string())
-            }
-        }
+        Err(error(
+            category::INVALID_INPUT,
+            format!("{field} '{value}' is not a hex colour"),
+            "Use six hex digits, such as \"#1F6FEB\".",
+        ))
+    }
+}
+
+/// Parse a color string into a `ColorSpec`: six hex digits (`#` optional) as RGB, or a theme
+/// colour name (dk1, lt1, dk2, lt2, accent1–accent6, hlink, folHlink).
+fn parse_color_spec(s: &str) -> Result<zavora_slide_oxml::ColorSpec, CallToolResult> {
+    if let Ok(hex) = hex_colour("color", s) {
+        return Ok(zavora_slide_oxml::ColorSpec::Rgb(hex));
+    }
+    SchemeColor::from_val(s.trim())
+        .map(zavora_slide_oxml::ColorSpec::Theme)
+        .ok_or_else(|| {
+            error(
+                category::INVALID_INPUT,
+                format!("color '{s}' is neither a hex colour nor a theme colour"),
+                "Use six hex digits such as \"#1F6FEB\", or a theme colour: dk1, lt1, dk2, \
+                 lt2, accent1 to accent6, hlink, folHlink.",
+            )
+        })
+}
+
+/// Check a value against the names the file format allows for `field`.
+fn one_of(field: &str, value: &str, allowed: &[&str]) -> Result<(), CallToolResult> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(error(
+            category::INVALID_INPUT,
+            format!("{field} '{value}' is not allowed"),
+            format!("Use one of: {}.", allowed.join(", ")),
+        ))
+    }
+}
+
+const DASHES: &[&str] = &[
+    "solid",
+    "dot",
+    "dash",
+    "lgDash",
+    "dashDot",
+    "lgDashDot",
+    "lgDashDotDot",
+    "sysDash",
+    "sysDot",
+    "sysDashDot",
+    "sysDashDotDot",
+];
+
+const PATTERNS: &[&str] = &[
+    "pct5",
+    "pct10",
+    "pct20",
+    "pct25",
+    "pct30",
+    "pct40",
+    "pct50",
+    "pct60",
+    "pct70",
+    "pct75",
+    "pct80",
+    "pct90",
+    "horz",
+    "vert",
+    "ltHorz",
+    "ltVert",
+    "dkHorz",
+    "dkVert",
+    "narHorz",
+    "narVert",
+    "dashHorz",
+    "dashVert",
+    "cross",
+    "dnDiag",
+    "upDiag",
+    "ltDnDiag",
+    "ltUpDiag",
+    "dkDnDiag",
+    "dkUpDiag",
+    "wdDnDiag",
+    "wdUpDiag",
+    "dashDnDiag",
+    "dashUpDiag",
+    "diagCross",
+    "smCheck",
+    "lgCheck",
+    "smGrid",
+    "lgGrid",
+    "dotGrid",
+    "smConfetti",
+    "lgConfetti",
+    "horzBrick",
+    "diagBrick",
+    "solidDmnd",
+    "openDmnd",
+    "dotDmnd",
+    "plaid",
+    "sphere",
+    "weave",
+    "divot",
+    "shingle",
+    "wave",
+    "trellis",
+    "zigZag",
+];
+
+const UNDERLINES: &[&str] = &[
+    "none",
+    "words",
+    "sng",
+    "dbl",
+    "heavy",
+    "dotted",
+    "dottedHeavy",
+    "dash",
+    "dashHeavy",
+    "dashLong",
+    "dashLongHeavy",
+    "dotDash",
+    "dotDashHeavy",
+    "dotDotDash",
+    "dotDotDashHeavy",
+    "wavy",
+    "wavyHeavy",
+    "wavyDbl",
+];
+
+/// A BCP 47 language tag, as far as the attribute needs: letters, digits and hyphens.
+fn check_lang(lang: &str) -> Result<(), CallToolResult> {
+    if !lang.is_empty()
+        && lang.len() <= 35
+        && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        Ok(())
+    } else {
+        Err(error(
+            category::INVALID_INPUT,
+            format!("lang '{lang}' is not a language tag"),
+            "Use a tag such as \"en-US\" or \"fr-FR\".",
+        ))
     }
 }
 

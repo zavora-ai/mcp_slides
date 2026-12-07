@@ -7,8 +7,8 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInput {
-    /// "blank" (default) or a `business:*` deck template (templates land in a
-    /// later phase). Omit for a blank deck.
+    /// "blank" (default), or `business:<pitch|quarterly_review|training|roadmap>` for a deck
+    /// template (see list_templates). Omit for a blank deck.
     pub format: Option<String>,
     /// Optional data to fill a deck template. Ignored for blank decks.
     pub data: Option<serde_json::Value>,
@@ -30,7 +30,8 @@ pub struct SaveInput {
     /// resolved against the first allowed directory.
     pub output_path: String,
     /// Replace the file if it already exists. Default false: an existing file is
-    /// left untouched and the call fails.
+    /// left untouched and the call fails — unless it is the file this deck was opened from or
+    /// one this handle already wrote, which is replaced without it.
     pub overwrite: Option<bool>,
 }
 
@@ -236,7 +237,8 @@ pub struct RenderSlideInput {
     /// File to write the image to (.png or .svg, matching `format`), inside an
     /// allowed directory. Omit to receive the image inline in the result instead.
     pub output_path: Option<String>,
-    /// Replace `output_path` if it already exists. Default false.
+    /// Replace `output_path` if it already exists. Default false; a file this handle already
+    /// wrote is replaced without it.
     pub overwrite: Option<bool>,
 }
 
@@ -246,7 +248,8 @@ pub struct SavePdfInput {
     pub handle: String,
     /// Destination .pdf path inside an allowed directory.
     pub output_path: String,
-    /// Replace the file if it already exists. Default false.
+    /// Replace the file if it already exists. Default false; a file this handle already wrote
+    /// is replaced without it.
     pub overwrite: Option<bool>,
 }
 
@@ -257,7 +260,7 @@ pub struct SavePdfInput {
 pub struct SetShapeGeometryInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Left position in inches.
     pub left_in: f64,
@@ -276,7 +279,7 @@ pub struct SetShapeGeometryInput {
 pub struct DeleteShapeInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
 }
 
@@ -311,7 +314,7 @@ pub struct AddParagraphInput {
 pub struct DeleteParagraphInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index to delete.
     pub para_idx: usize,
@@ -322,7 +325,7 @@ pub struct DeleteParagraphInput {
 pub struct MoveParagraphInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Current paragraph index (0-based).
     pub from: usize,
@@ -337,7 +340,7 @@ pub struct MoveParagraphInput {
 pub struct AddRunInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index within the shape's text frame.
     pub para_idx: usize,
@@ -360,7 +363,7 @@ pub struct AddRunInput {
 pub struct EditRunInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index within the shape's text frame.
     pub para_idx: usize,
@@ -375,7 +378,7 @@ pub struct EditRunInput {
 pub struct DeleteRunInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index within the shape's text frame.
     pub para_idx: usize,
@@ -388,7 +391,7 @@ pub struct DeleteRunInput {
 pub struct AddLineBreakInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index within the shape's text frame.
     pub para_idx: usize,
@@ -403,7 +406,7 @@ pub struct AddLineBreakInput {
 pub struct SetAutofitInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Autofit mode: "none" (no autofit), "shrink" (shrink text on overflow),
     /// or "resize" (resize shape to fit text).
@@ -420,7 +423,7 @@ pub struct SetAutofitInput {
 pub struct SetRunFormatInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index within the shape's text frame.
     pub para_idx: usize,
@@ -453,7 +456,7 @@ pub struct SetRunFormatInput {
 pub struct SetParagraphFormatInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Zero-based paragraph index.
     pub para_idx: usize,
@@ -489,7 +492,7 @@ pub struct GradientStop {
 pub struct SetShapeFillInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Fill type: "solid", "gradient", "pattern", "none".
     pub fill_type: String,
@@ -512,7 +515,7 @@ pub struct SetShapeFillInput {
 pub struct SetShapeLineInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index within the slide.
+    /// Zero-based shape index within the slide, as read_slide lists it.
     pub shape_idx: usize,
     /// Line type: "styled" or "none".
     pub line_type: String,
@@ -819,7 +822,7 @@ pub struct AddChartInput {
 pub struct SetChartDataInput {
     pub handle: String,
     pub slide: usize,
-    /// Zero-based shape index of the chart.
+    /// The chart's shape index on the slide (the `shape_idx` read_slide lists for it).
     pub shape_idx: usize,
     pub categories: Vec<String>,
     pub series: Vec<ChartSeries>,
