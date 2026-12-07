@@ -51,11 +51,56 @@
 - `add_run` dropped formatting errors silently.
 - A stateless client closing stdin no longer makes the process exit with an
   error.
+- A deck with a JPEG picture opened in PowerPoint only through a repair
+  prompt: the picture part had no content type. Every picture and background
+  image now has one for its own extension.
+- `add_paragraph`, `add_autoshape`, `add_connector`, `add_freeform`,
+  `set_footer` and the 31 other editing tools refused a deck that was created
+  rather than opened ("requires an opened slide"); every tool now works on a
+  new deck without a save and reopen.
+- On an opened deck, `read_slide`, `extract_outline`, `to_markdown` and
+  `inspect_slide` merged a slide's text into one shape and lost its title, so a
+  `shape_idx` could not be found. They now list each shape with the
+  `shape_idx` every editing tool uses; `read_slide` adds each shape's kind,
+  name, paragraphs, runs, position, table size and alt text.
+- `render_slide` and `save_pdf` drew every chart as a grey box, and on an
+  opened deck dropped pictures and collapsed the text. Both now draw the deck
+  as it stands, charts from their own values, and list under `not_drawn`
+  anything they leave out.
+- `set_footer` could not succeed: it now adds a footer placeholder to a slide
+  that has none.
+- `get_doc_properties` on a new deck returned the defaults after
+  `set_doc_properties`.
+- `set_chart_data`'s `shape_idx` counted charts only; it is now the chart's
+  `shape_idx`, as its description says.
+- `set_image_rotation` on a table wrote XML outside the schema; it now refuses
+  a shape that is not a picture.
+- `apply_theme`, `set_slide_size` and the first speaker notes on an opened
+  deck rebuilt it from its text, losing pictures, tables and charts; they now
+  change only what they name.
+- `add_image`, `set_background` and `add_table` on an opened slide replaced
+  or lost the slide's other content.
+- A deck with notes had no notes master in `presentation.xml`, which hung
+  macOS Quick Look.
+- A slide id with no relationship opened as an extra empty slide.
+- A new autoshape or connector had no shape style, so PowerPoint drew it
+  without a fill or line.
+- Index errors suggest the tool that lists the indices (`describe_presentation`
+  for slides, `read_slide` for shapes, paragraphs and runs) instead of
+  "Check the tool parameters."
+- Colours, gradient stops, dash and pattern names, underline styles, bullet
+  kinds, language tags, alignment, size and baseline are checked before they
+  reach the file, so a bad value is refused instead of saved.
+- `create_presentation`'s description lists the four `business:*` templates
+  instead of saying templates arrive later.
 
 ### Changed
 
 - **Breaking:** files outside the allowed directories, existing output files
-  without `overwrite: true`, and non-`http(s)`/`mailto` links are refused.
+  the handle did not open or write without `overwrite: true`, and
+  non-`http(s)`/`mailto` links are refused. A handle replaces its own source
+  file or a file it wrote without `overwrite`, and save, render and PDF results
+  report `replaced_existing`.
 - **Breaking:** `render_slide`'s `output_path` is optional; `set_click_action`
   with `"jump"` takes a zero-based slide index, like every other `slide`
   parameter.
@@ -65,6 +110,16 @@
 - Tasks run for `render_slide`, `save_pdf` and `diff_slide_render`, the tools
   whose cost grows with the deck, instead of the run-editing tools.
 - `tools/list` is cacheable for an hour.
+- Tools that add a shape (`add_text_box`, `add_shape`, `add_image`,
+  `add_table`, `add_autoshape`, `add_connector`, `add_freeform`, `add_chart`)
+  return its `shape_idx`; `inspect_slide` elements carry `shape_idx`.
+- `add_text_box` makes each line of its text a paragraph.
+- `set_slide_layout` reports `changed: false`: it checks a layout name and
+  leaves the slide as it is.
+- An `access_denied` message, and not only its suggestion, names
+  `SLIDES_MCP_ALLOWED_DIRS` and `--allow-dir`; the suggestion says the variable
+  takes directories separated like `PATH`.
+- `add_table` accepts 1–1,000 rows and 1–100 columns.
 
 ## [0.1.1] - 2026-08-25
 
